@@ -1,10 +1,11 @@
-// The API keys screen: what has standing, non-browser access to this app.
+// API keys: what has standing, non-browser access to this app. Your own are a
+// card on the Account screen; an admin's view of every key is its own screen.
 //
 // Its own file with its own init(), per the convention in the frontend
 // reference -- app.js stays the account/admin screen rather than growing a
 // second one. app.js calls Keys.init( me ) once it knows who is signed in.
 //
-// Two sections, and the difference matters: "my keys" is for every signed-in
+// Two places, and the difference matters: "my keys" is for every signed-in
 // user, and the all-keys table is the admin's answer to "who and what can get
 // in". A key created here carries a role from the same set users have, and can
 // never be given more than the account that owns it.
@@ -25,19 +26,39 @@ const Keys = {
     if ( me.api_keys_enabled === false ) return;
 
     Dom.show( Dom.get( "api-keys-panel" ) , true );
-    // Only an admin is offered the role choice. A non-admin has exactly one
-    // option, and an "admin" entry the server would refuse is worse than no
-    // choice at all.
-    Dom.show( Dom.get( "key-role-field" ) , me.role === "admin" );
+    // What a key can call: api.json in app.repo, else the server's own.
+    if ( me.openapi_url ) {
+      Dom.get( "key-spec-link" ).setAttribute( "href" , me.openapi_url );
+      Dom.show( Dom.get( "key-spec-line" ) , true );
+      // The same reference written for people, config/api.md: where the
+      // repository's site renders it when app.repo is set, else this
+      // server's own /docs/api page.
+      if ( me.api_doc_url ) {
+        Dom.get( "key-doc-link" ).setAttribute( "href" , me.api_doc_url );
+        Dom.show( Dom.get( "key-doc-part" ) , true );
+      }
+    }
+    // The role choice: user or viewer for everyone, admin only for an admin.
+    // An "admin" entry the server would refuse is worse than no entry at all.
+    Dom.show( Dom.get( "key-role-field" ) , me.role !== "viewer" );
+    const adminOption = Dom.get( "key-role" ).querySelector( "option[value=admin]" );
+    adminOption.disabled = !App.isAdmin( me );
+    Dom.show( adminOption , App.isAdmin( me ) );
     Dom.onSubmit( Dom.get( "create-key-form" ) , this.onCreate.bind( this ) );
     Dom.get( "copy-key-button" ).addEventListener( "click" , this.onCopy.bind( this ) );
+    Pager.sortable( "keys-table" , () => this.refresh() );
+    Pager.search( "keys-table" , "keys-search" , () => this.refresh() );
+    Pager.filter( "keys-table" , "keys-live-only" , { live: true } , () => this.refresh() );
     await this.refresh();
 
-    if ( me.role !== "admin" ) return;
+    if ( !App.isAdmin( me ) || me.scope === "c" ) return;
     Dom.show( Dom.get( "admin-keys-panel" ) , true );
     Dom.onSubmit( Dom.get( "create-user-key-form" ) , this.onCreateFor.bind( this ) );
     Dom.get( "user-key-user" ).addEventListener( "change" , this.onTargetChange.bind( this ) );
     Dom.get( "copy-user-key-button" ).addEventListener( "click" , () => Dom.copy( Dom.get( "user-key-secret-value" ) ) );
+    Pager.sortable( "admin-keys-table" , () => this.refreshAll() );
+    Pager.search( "admin-keys-table" , "admin-keys-search" , () => this.refreshAll() );
+    Pager.filter( "admin-keys-table" , "admin-keys-live-only" , { live: true } , () => this.refreshAll() );
     await this.refreshAll();
   },
 
@@ -56,7 +77,7 @@ const Keys = {
   async onCreate( event ) {
     event.preventDefault();
     const name = Dom.get( "key-name" ).value.trim();
-    const role = this.me.role === "admin" ? Dom.get( "key-role" ).value : "user";
+    const role = Dom.get( "key-role" ).value;
 
     // An empty field means "no opinion", which the server reads as its
     // configured default. Sending 0 instead would ask for a key that never
@@ -68,8 +89,9 @@ const Keys = {
       const created = await Api.createKey( name , role , expiresInDays );
       this.showSecret( created.credential );
       Dom.get( "key-name" ).value = "";
+      Dom.get( "key-days" ).value = "";
       await this.refresh();
-      if ( this.me.role === "admin" ) await this.refreshAll();
+      if ( App.inInstanceAdmin() ) await this.refreshAll();
     } catch ( error ) {
       App.showError( error.message );
     }
@@ -80,7 +102,7 @@ const Keys = {
   // picks the owner, and a disabled account cannot hold a new key.
   mayMintFor( user ) {
     if ( user.id === this.me.id || user.owner || user.disabled ) return false;
-    return user.role !== "admin" || this.me.is_owner;
+    return App.mayManage( user );
   },
 
   // Every page of accounts, since a picker missing someone looks like a bug.
@@ -105,13 +127,16 @@ const Keys = {
     this.onTargetChange();
   },
 
-  // An admin role is only a real choice for an admin account.
+  // A key never outranks its account (viewer < user < admin; an instance
+  // admin's keys are admin keys at most), so only the
+  // roles up to the account's own are offered.
   onTargetChange() {
     const target = this.targets.get( Dom.get( "user-key-user" ).value );
     const role = Dom.get( "user-key-role" );
-    const admin = target !== undefined && target.role === "admin";
-    role.querySelector( "option[value=admin]" ).disabled = !admin;
-    if ( !admin ) role.value = "user";
+    const rank = { viewer: 1 , user: 2 , admin: 3 , instance_admin: 3 };
+    const ceiling = target === undefined ? 2 : rank[ target.role ] || 1;
+    role.querySelectorAll( "option" ).forEach( ( option ) => { option.disabled = rank[ option.value ] > ceiling; } );
+    if ( rank[ role.value ] > ceiling ) role.value = ceiling >= 2 ? "user" : "viewer";
   },
 
   async onCreateFor( event ) {
@@ -125,6 +150,7 @@ const Keys = {
       Dom.text( Dom.get( "user-key-secret-value" ) , created.credential );
       Dom.show( Dom.get( "user-key-secret-box" ) , true );
       Dom.get( "user-key-name" ).value = "";
+      Dom.get( "user-key-days" ).value = "";
       await this.refreshAll();
     } catch ( error ) {
       App.showError( error.message );
@@ -136,7 +162,9 @@ const Keys = {
   // table this one is not. This table keeps its row, so the name being edited
   // does not vanish from under the keyboard; the other shows the same key.
   nameCell( key , rename , refreshOther ) {
-    const cell = Dom.el( "td" , { children: [ Dom.editable( key.name , {
+    // A viewer changes nothing, its own keys' names included.
+    const plain = Keys.me.role === "viewer" ? Dom.el( "span" , { text: key.name } ) : null;
+    const cell = Dom.el( "td" , { children: [ plain || Dom.editable( key.name , {
       label: I18n.get( "api_keys.table_name" ),
       maxLength: 80,
       save: async function ( name ) {
@@ -152,6 +180,10 @@ const Keys = {
         refreshOther().catch( ( error ) => App.showError( error.message ) );
       },
     } ) ] } );
+    cell.appendChild( Dom.el( "div" , {
+      class: "small text-body-secondary",
+      children: [ Dom.el( "span" , { text: I18n.get( "api_keys.created" ) + " " } ) , Dom.when( key.created_at ) ],
+    } ) );
     if ( key.created_by ) {
       cell.appendChild( Dom.el( "div" , {
         class: "small text-body-secondary",
@@ -170,6 +202,82 @@ const Keys = {
   statusBadge( key ) {
     const tone = key.revoked ? "secondary" : key.expired ? "warning" : "success";
     return Dom.badge( Keys.statusText( key ) , tone );
+  },
+
+  // The status cell: the badge, and a second one while the key may make
+  // sign-in links, so that stands out in both tables.
+  statusCell( key ) {
+    const badges = [ Keys.statusBadge( key ) ];
+    if ( key.may_sign_in && key.live ) {
+      badges.push( document.createTextNode( " " ) , Dom.badge( I18n.get( "api_keys.status_sign_in" ) , "warning" ) );
+    }
+    if ( key.may_mint_keys && key.live ) {
+      badges.push( document.createTextNode( " " ) , Dom.badge( I18n.get( "api_keys.status_mint" ) , "danger" ) );
+    }
+    if ( key.agent_key ) {
+      badges.push( document.createTextNode( " " ) , Dom.badge( I18n.get( "api_keys.status_agent" ) , "info" ) );
+    }
+    if ( key.minted_by_key ) {
+      const text = I18n.get( key.agent_key ? "api_keys.agent_minted_by" : "api_keys.minted_by" ).replace( "{key}" , () => key.minted_by_key );
+      badges.push( Dom.el( "div" , { class: "small text-body-secondary" , text } ) );
+    }
+    return Dom.el( "td" , { children: badges } );
+  },
+
+  // The switch for letting one of your own keys make a login link for your
+  // account. Only on your own table: nobody else may flip it, not even an
+  // admin. Turning it on asks first, since the key then is as good as a
+  // browser session; turning it off does not, and voids any unused link the
+  // key made. Either way it takes effect on the key's next request.
+  signInButton( key ) {
+    const text = I18n.get( key.may_sign_in ? "api_keys.sign_in_on_button" : "api_keys.sign_in_off_button" );
+    if ( text === "" || ( !key.live && !key.may_sign_in ) ) return null;
+    return Dom.el( "button" , {
+      class: key.may_sign_in ? "btn btn-sm btn-warning" : "btn btn-sm btn-outline-secondary",
+      text: text,
+      attrs: { "aria-pressed": key.may_sign_in ? "true" : "false" },
+      on: { click: async function () {
+        const on = !key.may_sign_in;
+        if ( on ) {
+          const question = I18n.get( "api_keys.sign_in_confirm" );
+          if ( question !== "" && !( await Dom.confirm( question ) ) ) return;
+        }
+        try {
+          await Api.setKeySignIn( key.id , on );
+          await Keys.refreshBoth();
+        } catch ( error ) {
+          App.showError( error.message );
+          return;
+        }
+        Dom.toast( I18n.get( on ? "api_keys.sign_in_turned_on" : "api_keys.sign_in_turned_off" ) , "ok" );
+      } },
+    } );
+  },
+
+  // The owner's switch for letting one of the owner's own admin keys mint
+  // keys for every other account: what an outside admin tool such as
+  // ProjectPortal holds. Only on the owner's own table, on an admin key that
+  // was not minted itself; turning it on asks first.
+  mintButton( key ) {
+    if ( !( Keys.me.is_owner || Keys.me.account_role === "instance_admin" ) || key.minted_by_key || key.role !== "admin" ) return null;
+    if ( !key.live && !key.may_mint_keys ) return null;
+    return Dom.el( "button" , {
+      class: key.may_mint_keys ? "btn btn-sm btn-danger" : "btn btn-sm btn-outline-secondary",
+      text: I18n.get( key.may_mint_keys ? "api_keys.mint_on_button" : "api_keys.mint_off_button" ),
+      attrs: { "aria-pressed": key.may_mint_keys ? "true" : "false" },
+      on: { click: async function () {
+        const on = !key.may_mint_keys;
+        if ( on && !( await Dom.confirm( I18n.get( "api_keys.mint_confirm" ) ) ) ) return;
+        try {
+          await Api.setKeyMintKeys( key.id , on );
+          await Keys.refreshBoth();
+        } catch ( error ) {
+          App.showError( error.message );
+          return;
+        }
+        Dom.toast( I18n.get( on ? "api_keys.mint_turned_on" : "api_keys.mint_turned_off" ) , "ok" );
+      } },
+    } );
   },
 
   // revokeButton and deleteButton are shared by both tables: the only
@@ -195,7 +303,7 @@ const Keys = {
         try {
           await revoke( key.id );
           await Keys.refresh();
-          if ( Keys.me.role === "admin" ) await Keys.refreshAll();
+          if ( App.inInstanceAdmin() ) await Keys.refreshAll();
         } catch ( error ) { App.showError( error.message ); }
       } },
     } );
@@ -264,27 +372,30 @@ const Keys = {
 
   async refreshBoth() {
     await Keys.refresh();
-    if ( Keys.me.role === "admin" ) await Keys.refreshAll();
+    if ( App.inInstanceAdmin() ) await Keys.refreshAll();
   },
 
   async refresh() {
     const body = Dom.get( "keys-table" ).querySelector( "tbody" );
-    await Pager.load( "keys-table" , "keys" , ( offset ) => Api.listKeys( offset ) , function ( key ) {
+    await Pager.load( "keys-table" , "keys" , ( offset ) => Api.listKeys( offset , Pager.params( "keys-table" ) ) , function ( key ) {
       // createElement + textContent throughout: a key's name is free text its
       // owner typed. See the note at the top of dom.js.
       body.appendChild( Dom.el( "tr" , { children: [
         Keys.nameCell( key , ( id , name , expect ) => Api.renameKey( id , name , expect ) ,
-          async () => { if ( Keys.me.role === "admin" ) await Keys.refreshAll(); } ),
+          async () => { if ( App.inInstanceAdmin() ) await Keys.refreshAll(); } ),
         Dom.el( "td" , { text: key.role } ),
-        Dom.el( "td" , { children: [ Keys.statusBadge( key ) ] } ),
+        Keys.statusCell( key ),
         Dom.el( "td" , { children: [ Dom.when( key.last_used_at , I18n.get( "api_keys.never" ) ) ] } ),
         Dom.el( "td" , { children: [ Dom.when( key.expires_at , I18n.get( "api_keys.never" ) ) ] } ),
         Dom.el( "td" , { children: [
-          Dom.el( "div" , { class: "row-actions" , children: [
+          // A viewer's keys are listed, not changed: the server would refuse.
+          Dom.rowActions( key.name , Keys.me.role === "viewer" ? [] : [
             Keys.expiryButton( key , function ( id , days ) { return Api.setKeyExpiry( id , days ); } ),
+            Keys.signInButton( key ),
+            Keys.mintButton( key ),
             Keys.revokeButton( key , function ( id ) { return Api.revokeKey( id ); } ),
             Keys.deleteButton( key , function ( id ) { return Api.deleteKey( id ); } , function ( id ) { return Api.restoreKey( id ); } ),
-          ].filter( Boolean ) } ),
+          ] ),
         ] } ),
       ] } ) );
     } );
@@ -293,20 +404,20 @@ const Keys = {
   async refreshAll() {
     await this.loadTargets();
     const body = Dom.get( "admin-keys-table" ).querySelector( "tbody" );
-    await Pager.load( "admin-keys-table" , "keys" , ( offset ) => Api.listAllKeys( offset ) , function ( key ) {
+    await Pager.load( "admin-keys-table" , "keys" , ( offset ) => Api.listAllKeys( offset , Pager.params( "admin-keys-table" ) ) , function ( key ) {
       body.appendChild( Dom.el( "tr" , { children: [
         Dom.el( "td" , { text: key.display_name || ( "#" + key.user_id ) } ),
         Keys.nameCell( key , ( id , name , expect ) => Api.renameAnyKey( id , name , expect ) , () => Keys.refresh() ),
         Dom.el( "td" , { text: key.role } ),
-        Dom.el( "td" , { children: [ Keys.statusBadge( key ) ] } ),
+        Keys.statusCell( key ),
         Dom.el( "td" , { children: [ Dom.when( key.last_used_at , I18n.get( "api_keys.never" ) ) ] } ),
         Dom.el( "td" , { children: [ Dom.when( key.expires_at , I18n.get( "api_keys.never" ) ) ] } ),
         Dom.el( "td" , { children: [
-          Dom.el( "div" , { class: "row-actions" , children: [
+          Dom.rowActions( key.name , [
             Keys.mayExtend( key ) ? Keys.expiryButton( key , function ( id , days ) { return Api.setAnyKeyExpiry( id , days ); } ) : null,
             Keys.revokeButton( key , function ( id ) { return Api.revokeAnyKey( id ); } ),
             Keys.deleteButton( key , function ( id ) { return Api.deleteAnyKey( id ); } , function ( id ) { return Api.restoreAnyKey( id ); } ),
-          ].filter( Boolean ) } ),
+          ] ),
         ] } ),
       ] } ) );
     } );

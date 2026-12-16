@@ -31,6 +31,7 @@ import (
 	fmt "fmt"
 	io "io"
 	net "net"
+	netip "net/netip"
 	url "net/url"
 	os "os"
 	filepath "path/filepath"
@@ -38,6 +39,7 @@ import (
 	runtime "runtime"
 	strings "strings"
 	time "time"
+	unicode "unicode"
 
 	yaml "gopkg.in/yaml.v3"
 )
@@ -56,6 +58,11 @@ const (
 	ConfigDirName     = "config"
 	ConfigFileName    = "config.yaml"
 	DatabaseFileName  = "app.db"
+	// ControlFileName and InstancesDirName are the layout since instances:
+	// control.db, and instances/<iid>/app.db beneath it. DatabaseFileName is
+	// the single top-level file from before.
+	ControlFileName   = "control.db"
+	InstancesDirName  = "instances"
 	ControlSocketName = "control.sock"
 	StorageDirName    = "storage"
 	// FilesDirName is inside storage, so backups carry finished files.
@@ -110,16 +117,24 @@ type File struct {
 	Auth   AuthSection   `yaml:"auth"`
 	Logs   LogsSection   `yaml:"logs"`
 	Backups BackupsSection `yaml:"backups"`
+	Instances InstancesSection `yaml:"instances"`
 	Metrics MetricsSection `yaml:"metrics"`
 	Webhooks WebhooksSection `yaml:"webhooks"`
 	Push     PushSection     `yaml:"push"`
 	Files    FilesSection    `yaml:"files"`
+	Transfer TransferSection `yaml:"transfer"`
 	Docker DockerSection `yaml:"docker"`
 	Build  BuildSection  `yaml:"build"`
 }
 
 type AppSection struct {
-	Name string `yaml:"name"`
+	Name        string `yaml:"name"`
+	Repo        string `yaml:"repo"`
+	Description string `yaml:"description"`
+	Accent      string `yaml:"accent"`
+	Initials    string `yaml:"initials"`
+	Look        string `yaml:"look"`
+	ShowAbout   bool   `yaml:"show_about"`
 }
 
 type ServerSection struct {
@@ -149,14 +164,17 @@ type ServerSection struct {
 	MCP                    bool   `yaml:"mcp"`
 	Maintenance            string `yaml:"maintenance"`
 	Announcement           string `yaml:"announcement"`
+	LiveReload             string `yaml:"live_reload"`
 }
 
 type AuthSection struct {
 	SessionTTLSeconds    int  `yaml:"session_ttl_seconds"`
 	SessionMaxAgeSeconds int  `yaml:"session_max_age_seconds"`
 	LoginTokenTTLSeconds int  `yaml:"login_token_ttl_seconds"`
+	MultiUseLoginTokenTTLSeconds int `yaml:"multi_use_login_token_ttl_seconds"`
 	APIKeys              bool `yaml:"api_keys"`
 	APIKeyTTLSeconds     int  `yaml:"api_key_ttl_seconds"`
+	Portal               bool `yaml:"portal"`
 	Passwords            bool `yaml:"passwords"`
 	TwoFactor            bool `yaml:"two_factor"`
 	InviteLinks          bool `yaml:"invite_links"`
@@ -171,6 +189,18 @@ type LogsSection struct {
 	StaticAssets      bool `yaml:"static_assets"`
 	UIClicks          bool `yaml:"ui_clicks"`
 	Echo              bool `yaml:"echo"`
+}
+
+// InstancesSection is config.yaml's instances section: the defaults every
+// instance in this server gets, and how the owner's side is guarded (spec
+// 14-instances.md).
+type InstancesSection struct {
+	OwnerTwoFactorRequired   bool  `yaml:"owner_two_factor_required"`
+	PurgeAfterDays           int   `yaml:"purge_after_days"`
+	MaxOpen                  int   `yaml:"max_open"`
+	DefaultMaxAccounts       int   `yaml:"default_max_accounts"`
+	DefaultStorageBytes      int   `yaml:"default_storage_bytes"`
+	DefaultRequestsPerMinute int   `yaml:"default_requests_per_minute"`
 }
 
 type BackupsSection struct {
@@ -199,6 +229,10 @@ type FilesSection struct {
 	MaxFileBytes         int  `yaml:"max_file_bytes"`
 	QuotaBytesPerUser    int  `yaml:"quota_bytes_per_user"`
 	AbandonedUploadHours int  `yaml:"abandoned_upload_hours"`
+}
+
+type TransferSection struct {
+	MaxBytes int64 `yaml:"max_bytes"`
 }
 
 type DockerSection struct {
@@ -323,12 +357,19 @@ type Config struct {
 	SessionTTL    time.Duration
 	SessionMaxAge time.Duration
 	LoginTokenTTL time.Duration
+	// MultiUseLoginTokenTTL is the default expiry of a link that works more
+	// than once (see models.ResolveLoginLink).
+	MultiUseLoginTokenTTL time.Duration
 
 	// APIKeysEnabled decides whether the Authorization: Bearer header is
 	// believed at all, and whether the endpoints that mint keys exist.
 	// Turning it off stops existing keys from authenticating too -- the rows
 	// stay, so switching it back on restores them.
 	APIKeysEnabled bool
+	// PortalEnabled is auth.portal as written: whether ProjectPortal's service
+	// accounts, their keys and the portal's routes are believed. Read PortalOn,
+	// which is also off while APIKeysEnabled is.
+	PortalEnabled bool
 	// PasswordsEnabled decides whether a password is believed at all, and
 	// whether an account can set one. Off keeps the hashes, so switching it
 	// back on restores them.
@@ -365,6 +406,23 @@ type Config struct {
 	Maintenance string
 	// Announcement is server.announcement: shown on every signed-in page.
 	Announcement string
+	// LiveReload is server.live_reload: auto, always or never. main.go
+	// decides with it whether open pages are told about frontend changes;
+	// see server/livereload.
+	LiveReload string
+	// Repo is app.repo with any trailing / or .git cut: where the source
+	// lives. Empty when it is not set. See RepoFile.
+	Repo string
+	// Description is app.description.
+	Description string
+	// Accent and Initials are app.accent and app.initials as written: empty
+	// means worked out from the name (server/brand). Look is app.look:
+	// style1 or style2, empty meaning style1.
+	Accent   string
+	Initials string
+	Look     string
+	// ShowAbout is app.show_about: About in the menu.
+	ShowAbout bool
 
 	// RateLimitSignInMax is the separate budget for signing in and joining.
 	RateLimitSignInMax int
@@ -389,16 +447,40 @@ type Config struct {
 
 	// Backups is the scheduled backup's settings; see server/backup.
 	Backups BackupsConfig
+	// Instances is config.yaml's instances section, resolved; see
+	// server/instances.
+	Instances InstancesConfig
 	// Webhooks is how outbound webhooks are sent; see server/webhooks.
 	Webhooks WebhooksConfig
 	// Push is how notifications are sent; see server/push.
 	Push PushConfig
 	// Files is how uploads are limited; see models/file.go.
 	Files FilesConfig
+	// Transfer is how large an account transfer bundle may be; see
+	// models/transfer.go.
+	Transfer TransferConfig
 
 	// file and raw are what this was built from, for NewHolder.
 	file *File
 	raw  []byte
+}
+
+// SessionCookieName is the session cookie's name: server.cookie_name, with
+// the __Host- prefix whenever cookies are Secure. A browser only accepts a
+// __Host- cookie that is Secure, has Path=/ and names no Domain, so a page on
+// a sibling subdomain cannot plant one here and sign the visitor in as
+// someone else. Switching secure_cookies therefore signs everyone out.
+func ( cfg *Config ) SessionCookieName() ( name string ) {
+	name = cfg.CookieName
+	if cfg.SecureCookies { name = "__Host-" + name }
+	return
+}
+
+// PortalOn is whether ProjectPortal is let in: auth.portal, and auth.api_keys,
+// since the portal reaches the app only through a key.
+func ( cfg *Config ) PortalOn() ( result bool ) {
+	result = cfg.APIKeysEnabled && cfg.PortalEnabled
+	return
 }
 
 // LogsConfig is config.yaml's logs section, resolved: sizes in bytes, and the
@@ -436,6 +518,13 @@ type FilesConfig struct {
 	UploadsDir string
 }
 
+// TransferConfig is config.yaml's transfer section, resolved.
+type TransferConfig struct {
+	// MaxBytes is the most an import reads of a bundle, both as sent and
+	// as unpacked.
+	MaxBytes int64
+}
+
 // WebhooksConfig is config.yaml's webhooks section, resolved.
 type WebhooksConfig struct {
 	Enabled             bool
@@ -449,6 +538,17 @@ type WebhooksConfig struct {
 type PushConfig struct {
 	Subject   string
 	InboxKeep time.Duration
+}
+
+// InstancesConfig is config.yaml's instances section, resolved. Zero in a
+// Default* limit means no limit.
+type InstancesConfig struct {
+	OwnerTwoFactorRequired   bool
+	PurgeAfter               time.Duration
+	MaxOpen                  int
+	DefaultMaxAccounts       int
+	DefaultStorageBytes      int64
+	DefaultRequestsPerMinute int
 }
 
 // BackupsConfig is config.yaml's backups section, resolved. Dir is where every
@@ -518,6 +618,26 @@ func Locate() ( path string , exists bool ) {
 		path = absolute
 	}
 	exists = isFile( path )
+	return
+}
+
+// hasData reports whether app_dir holds data that a new secret key could not
+// read: the legacy top-level database, control.db, or any entry under
+// instances/. found names what it saw, for the error message.
+func hasData( app_dir string , database_path string ) ( found string , result bool ) {
+	control := filepath.Join( app_dir , ControlFileName )
+	instances := filepath.Join( app_dir , InstancesDirName )
+	switch {
+	case isFile( database_path ):
+		found = database_path
+	case isFile( control ):
+		found = control
+	default:
+		if entries , err := os.ReadDir( instances ); err == nil && len( entries ) > 0 {
+			found = instances
+		}
+	}
+	result = found != ""
 	return
 }
 
@@ -628,7 +748,36 @@ var (
 	targetPattern    = regexp.MustCompile( `^[a-z0-9]+/[a-z0-9]+$` )
 	binaryPattern    = regexp.MustCompile( `^[A-Za-z0-9][A-Za-z0-9._-]*$` )
 	secretPattern    = regexp.MustCompile( `^[0-9a-fA-F]{64}$` )
+	// originPattern is the whole of an accepted server.public_url: a plain
+	// hostname or IP (IPv6 in brackets), an optional port, an optional
+	// trailing /. Nothing else, because scripts\run.bat and login.bat print
+	// the URL, and cmd would run what follows a & | < > ^ % or ".
+	originPattern    = regexp.MustCompile( `^(?i:https?)://([A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$` )
 )
+
+// The values of server.live_reload. Not on and off: YAML 1.1 readers take
+// those as true and false.
+const (
+	LiveReloadAuto   = "auto"
+	LiveReloadAlways = "always"
+	LiveReloadNever  = "never"
+)
+
+// LiveReloads answers whether open pages are told about frontend changes,
+// for a build stamped version serving static files from static_dir ("" when
+// they are embedded). auto means a build being worked on: unstamped, from
+// disk.
+func ( cfg *Config ) LiveReloads( version string , static_dir string ) ( result bool ) {
+	switch cfg.LiveReload {
+	case LiveReloadAlways:
+		result = true
+	case LiveReloadNever:
+		result = false
+	default:
+		result = version == "dev" && static_dir != ""
+	}
+	return
+}
 
 // Validate rejects values that would fail later in a confusing way -- a port
 // out of range, a Docker size the daemon would refuse, a build target go
@@ -665,19 +814,25 @@ func ( file *File ) Validate() ( err error ) {
 	}
 
 	check( strings.TrimSpace( file.App.Name ) != "" , "app.name must not be empty" )
+	check( validRepo( file.App.Repo ) ,
+		"app.repo %q must be empty or a repository address like https://github.com/you/app (https, no query)" , file.App.Repo )
+	check( len( file.App.Description ) <= 500 , "app.description must be 500 characters or fewer" )
+	check( validAccent( file.App.Accent ) , "app.accent %q must be empty or a color like #4338ca" , file.App.Accent )
+	check( validInitials( file.App.Initials ) , "app.initials %q must be empty or one to three letters or digits" , file.App.Initials )
+	check( file.App.Look == "" || file.App.Look == "style1" || file.App.Look == "style2" , "app.look %q must be style1 or style2" , file.App.Look )
 
 	server := file.Server
 	check( strings.TrimSpace( server.Host ) != "" , "server.host must not be empty" )
 	check( server.Port >= 1 && server.Port <= 65535 , "server.port must be 1-65535, got %d" , server.Port )
 	check( validPublicURL( server.PublicURL ) ,
-		"server.public_url %q must be empty or a bare origin like https://app.example.com (http or https, no path)" , server.PublicURL )
+		"server.public_url %q must be empty or a bare origin like https://app.example.com (http or https, a plain hostname or IP, optional port, no path)" , server.PublicURL )
 	check( strings.TrimSpace( server.CookieName ) != "" , "server.cookie_name must not be empty" )
 	check( strings.TrimSpace( server.ProxyHeader ) != "" , "server.proxy_header must not be empty" )
 	check( server.TrustProxy == false || len( server.TrustedProxies ) > 0 ,
 		"server.trust_proxy is true but server.trusted_proxies is empty -- list the address or CIDR range your reverse proxy connects from" )
 	for _ , entry := range server.TrustedProxies {
 		check( validProxyEntry( entry ) , "server.trusted_proxies entry %q must be an IP address or a CIDR range like 10.0.0.0/8" , entry )
-		check( entry != "0.0.0.0/0" && entry != "::/0" , "server.trusted_proxies entry %q trusts every address, which lets any client forge its own IP" , entry )
+		check( narrowEnoughProxy( entry ) , "server.trusted_proxies entry %q is wider than /8 (IPv4) or /16 (IPv6), so it trusts addresses that are not your proxy and lets them forge their own IP -- name the proxy's own address" , entry )
 	}
 	check( server.BodyLimitBytes > 0 , "server.body_limit_bytes must be positive" )
 	check( server.RateLimitMax > 0 , "server.rate_limit_max must be positive" )
@@ -687,12 +842,15 @@ func ( file *File ) Validate() ( err error ) {
 	check( server.RateLimitSendMax > 0 , "server.rate_limit_send_max must be positive" )
 	check( server.Maintenance == MaintenanceNone || server.Maintenance == MaintenanceReadOnly || server.Maintenance == MaintenanceFull ,
 		"server.maintenance must be none, read_only or full" )
+	check( server.LiveReload == LiveReloadAuto || server.LiveReload == LiveReloadAlways || server.LiveReload == LiveReloadNever ,
+		"server.live_reload must be auto, always or never" )
 	check( len( server.Announcement ) <= 500 , "server.announcement must be 500 characters or fewer" )
 
 	auth := file.Auth
 	check( auth.SessionTTLSeconds > 0 , "auth.session_ttl_seconds must be positive" )
 	check( auth.SessionMaxAgeSeconds >= auth.SessionTTLSeconds , "auth.session_max_age_seconds must be at least auth.session_ttl_seconds" )
 	check( auth.LoginTokenTTLSeconds > 0 , "auth.login_token_ttl_seconds must be positive" )
+	check( auth.MultiUseLoginTokenTTLSeconds > 0 , "auth.multi_use_login_token_ttl_seconds must be positive" )
 	check( auth.APIKeyTTLSeconds > 0 , "auth.api_key_ttl_seconds must be positive" )
 
 	logs := file.Logs
@@ -708,6 +866,13 @@ func ( file *File ) Validate() ( err error ) {
 	check( file.Files.QuotaBytesPerUser > 0 , "files.quota_bytes_per_user must be positive" )
 	check( file.Files.AbandonedUploadHours > 0 , "files.abandoned_upload_hours must be positive" )
 	check( file.Files.Enabled == false || server.BodyLimitBytes >= FileChunkBytes , "server.body_limit_bytes must be at least %d while files.enabled is on: that is the size of one piece of an upload" , FileChunkBytes )
+	check( file.Transfer.MaxBytes > 0 , "transfer.max_bytes must be positive" )
+	instances := file.Instances
+	check( instances.PurgeAfterDays >= 1 , "instances.purge_after_days must be at least 1, got %d" , instances.PurgeAfterDays )
+	check( instances.MaxOpen >= 1 , "instances.max_open must be at least 1, got %d" , instances.MaxOpen )
+	check( instances.DefaultMaxAccounts >= 0 , "instances.default_max_accounts must be 0 (no limit) or more" )
+	check( instances.DefaultStorageBytes >= 0 , "instances.default_storage_bytes must be 0 (no limit) or more" )
+	check( instances.DefaultRequestsPerMinute >= 0 , "instances.default_requests_per_minute must be 0 (no limit) or more" )
 	backups := file.Backups
 	check( backups.IntervalHours >= 1 , "backups.interval_hours must be at least 1, got %d" , backups.IntervalHours )
 	check( backups.Keep >= 1 , "backups.keep must be at least 1, got %d" , backups.Keep )
@@ -750,6 +915,29 @@ func ( validation *ValidationError ) Error() ( result string ) {
 	return
 }
 
+// narrowEnoughProxy refuses a trusted range wider than /8 for IPv4 or /16 for
+// IPv6 (an IPv4 range written as IPv6, ::ffff:a.b.c.d/n, counts as IPv4).
+// Comparing strings caught only 0.0.0.0/0 and ::/0, while 1.2.3.4/0, ::1/0 and
+// 0.0.0.0/1 with 128.0.0.0/1 trust every address just the same. Cloudflare's
+// widest ranges are /13 and /29. An address alone, or one that does not
+// parse (validProxyEntry says so), passes here.
+func narrowEnoughProxy( value string ) ( result bool ) {
+	result = true
+	if strings.Contains( value , "/" ) == false { return }
+	prefix , err := netip.ParsePrefix( strings.TrimSpace( value ) )
+	if err != nil { return }
+	bits := prefix.Bits()
+	switch {
+	case prefix.Addr().Is4():
+		result = bits >= 8
+	case prefix.Addr().Is4In6() && bits >= 96:
+		result = bits >= 96 + 8
+	default:
+		result = bits >= 16
+	}
+	return
+}
+
 func validProxyEntry( value string ) ( result bool ) {
 	if strings.Contains( value , "/" ) {
 		_ , _ , err := net.ParseCIDR( value )
@@ -781,7 +969,59 @@ func validPublicURL( value string ) ( result bool ) {
 	}
 	parsed , err := url.Parse( value )
 	result = err == nil && ( parsed.Scheme == "http" || parsed.Scheme == "https" ) && parsed.Host != "" &&
-		( parsed.Path == "" || parsed.Path == "/" ) && parsed.RawQuery == "" && parsed.Fragment == "" && parsed.User == nil
+		( parsed.Path == "" || parsed.Path == "/" ) && parsed.RawQuery == "" && parsed.Fragment == "" && parsed.User == nil &&
+		originPattern.MatchString( value )
+	return
+}
+
+func validRepo( value string ) ( result bool ) {
+	if value == "" {
+		result = true
+		return
+	}
+	parsed , err := url.Parse( value )
+	result = err == nil && parsed.Scheme == "https" && parsed.Host != "" &&
+		parsed.RawQuery == "" && parsed.Fragment == "" && parsed.User == nil &&
+		strings.ContainsAny( value , " \n\r\t\"<>" ) == false
+	return
+}
+
+// validAccent is brand.ValidAccent, here because server/brand imports this
+// package: empty, or #rrggbb.
+func validAccent( value string ) ( result bool ) {
+	if value == "" { return true }
+	if len( value ) != 7 || value[ 0 ] != '#' { return }
+	for _ , char := range strings.ToLower( value[ 1: ] ) {
+		if strings.ContainsRune( "0123456789abcdef" , char ) == false { return }
+	}
+	result = true
+	return
+}
+
+// validInitials is brand.ValidInitials: empty, or one to three letters or
+// digits.
+func validInitials( value string ) ( result bool ) {
+	runes := []rune( value )
+	if len( runes ) > 3 { return }
+	for _ , char := range runes {
+		if unicode.IsLetter( char ) == false && unicode.IsDigit( char ) == false { return }
+	}
+	result = true
+	return
+}
+
+// cleanRepo is app.repo as links are built from it: no trailing / or .git.
+func cleanRepo( value string ) ( result string ) {
+	result = strings.TrimRight( strings.TrimSpace( value ) , "/" )
+	result = strings.TrimSuffix( result , ".git" )
+	return
+}
+
+// RepoFile is the address of one file in app.repo, on its default branch
+// (GitHub and GitLab both read HEAD as that), or "" when there is no repo.
+func ( cfg *Config ) RepoFile( path string ) ( result string ) {
+	if cfg.Repo == "" { return }
+	result = cfg.Repo + "/blob/HEAD/" + strings.TrimLeft( path , "/" )
 	return
 }
 
@@ -1032,8 +1272,10 @@ func build( file *File , path string , paths Paths , secret_key string ) ( cfg *
 		SessionTTL:    seconds( file.Auth.SessionTTLSeconds ),
 		SessionMaxAge: seconds( file.Auth.SessionMaxAgeSeconds ),
 		LoginTokenTTL: seconds( file.Auth.LoginTokenTTLSeconds ),
+		MultiUseLoginTokenTTL: seconds( file.Auth.MultiUseLoginTokenTTLSeconds ),
 
 		APIKeysEnabled: file.Auth.APIKeys,
+		PortalEnabled: file.Auth.Portal,
 		PasswordsEnabled: file.Auth.Passwords,
 		TwoFactorEnabled: file.Auth.TwoFactor,
 		InviteLinksEnabled: file.Auth.InviteLinks,
@@ -1041,6 +1283,13 @@ func build( file *File , path string , paths Paths , secret_key string ) ( cfg *
 		MCPEnabled:     file.Server.MCP,
 		Maintenance:    file.Server.Maintenance,
 		Announcement:   file.Server.Announcement,
+		LiveReload:     file.Server.LiveReload,
+		Repo:           cleanRepo( file.App.Repo ),
+		Description:    file.App.Description,
+		Accent:         file.App.Accent,
+		Initials:       file.App.Initials,
+		Look:           file.App.Look,
+		ShowAbout:      file.App.ShowAbout,
 		MetricsEnabled: file.Metrics.Enabled,
 
 		SecretKey:     secret_key,
@@ -1085,6 +1334,15 @@ func build( file *File , path string , paths Paths , secret_key string ) ( cfg *
 			AbandonedAfter:    time.Duration( file.Files.AbandonedUploadHours ) * time.Hour,
 			Dir:               filepath.Join( paths.AppDir , StorageDirName , FilesDirName ),
 			UploadsDir:        filepath.Join( paths.AppDir , UploadsDirName ),
+		},
+		Transfer: TransferConfig{ MaxBytes: file.Transfer.MaxBytes },
+		Instances: InstancesConfig{
+			OwnerTwoFactorRequired:   file.Instances.OwnerTwoFactorRequired,
+			PurgeAfter:               time.Duration( file.Instances.PurgeAfterDays ) * 24 * time.Hour,
+			MaxOpen:                  file.Instances.MaxOpen,
+			DefaultMaxAccounts:       file.Instances.DefaultMaxAccounts,
+			DefaultStorageBytes:      int64( file.Instances.DefaultStorageBytes ),
+			DefaultRequestsPerMinute: file.Instances.DefaultRequestsPerMinute,
 		},
 		Backups: BackupsConfig{
 			Enabled:  file.Backups.Enabled,

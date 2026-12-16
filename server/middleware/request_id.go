@@ -23,12 +23,18 @@ const (
 // follow a request keeps its own id.
 func RequestID() ( handler fiber.Handler ) {
 	handler = func( c fiber.Ctx ) ( err error ) {
-		id := encryption.GenerateRandomString( requestIDLength )
-		c.Locals( requestIDLocal , id )
-		c.Set( requestIDHeader , id )
+		assignRequestID( c )
 		err = c.Next()
 		return
 	}
+	return
+}
+
+// assignRequestID gives the request a new reference and sends it back.
+func assignRequestID( c fiber.Ctx ) ( id string ) {
+	id = encryption.GenerateRandomString( requestIDLength )
+	c.Locals( requestIDLocal , id )
+	c.Set( requestIDHeader , id )
 	return
 }
 

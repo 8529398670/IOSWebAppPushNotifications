@@ -20,7 +20,6 @@
 package mcp
 
 import (
-	bytes "bytes"
 	json "encoding/json"
 	errors "errors"
 	log "log"
@@ -28,6 +27,7 @@ import (
 
 	fiber "github.com/gofiber/fiber/v3"
 
+	apidoc "ipb/server/apidoc"
 	security "ipb/server/security"
 )
 
@@ -50,6 +50,10 @@ const (
 type Server struct {
 	Name    string
 	Version string
+	// Instructions, when set, is what initialize tells the model before any
+	// tool (spec MCP-18), from the request so addresses use the host the
+	// client reached.
+	Instructions func( c fiber.Ctx ) string
 	tools   []*Tool
 	by_name map[ string ]*Tool
 }
@@ -57,13 +61,6 @@ type Server struct {
 func New( name string , version string ) ( server *Server ) {
 	server = &Server{ Name: name , Version: version , by_name: map[ string ]*Tool{} }
 	return
-}
-
-type request struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params"`
 }
 
 type rpcError struct {
@@ -89,7 +86,7 @@ func ( server *Server ) Handle( c fiber.Ctx ) ( err error ) {
 	if origin := c.Get( fiber.HeaderOrigin ); origin != "" {
 		parsed , parse_err := url.Parse( origin )
 		if parse_err != nil || parsed.Host != c.Host() {
-			err = c.Status( fiber.StatusForbidden ).JSON( fiber.Map{ "error": "cross-origin requests are not accepted" } )
+			err = apidoc.Refuse( c , fiber.StatusForbidden , "cross-origin requests are not accepted" , "" )
 			return
 		}
 	}
@@ -97,64 +94,71 @@ func ( server *Server ) Handle( c fiber.Ctx ) ( err error ) {
 	// header on every request. One we never offered means the two sides
 	// disagree about the protocol, which is better said than guessed past.
 	if version := c.Get( "MCP-Protocol-Version" ); version != "" && supported( version ) == false {
-		err = c.Status( fiber.StatusBadRequest ).JSON( fiber.Map{ "error": "unsupported MCP-Protocol-Version" } )
+		err = apidoc.Refuse( c , fiber.StatusBadRequest , "unsupported MCP-Protocol-Version" , "" )
 		return
 	}
 
-	body := bytes.TrimSpace( c.Body() )
-	// JSON-RPC batches were removed from MCP in 2025-06-18; refusing them
-	// keeps one message per request, which is what makes the rate limiter
-	// and the logs mean something.
-	if len( body ) > 0 && body[ 0 ] == '[' {
-		err = server.fail( c , fiber.StatusBadRequest , nil , codeInvalidRequest , "batch requests are not supported" )
-		return
-	}
-	var message request
-	if json.Unmarshal( body , &message ) != nil {
+	parsed , malformed , batch := parseMessage( c.Body() )
+	if malformed {
 		err = server.fail( c , fiber.StatusBadRequest , nil , codeParseError , "parse error" )
 		return
 	}
-	if message.JSONRPC != "2.0" || message.Method == "" {
-		err = server.fail( c , fiber.StatusBadRequest , message.ID , codeInvalidRequest , "invalid request" )
+	// JSON-RPC batches were removed from MCP in 2025-06-18; refusing them
+	// keeps one message per request, which is what makes the rate limiter
+	// and the logs mean something.
+	if batch {
+		err = server.fail( c , fiber.StatusBadRequest , nil , codeInvalidRequest , "batch requests are not supported" )
+		return
+	}
+	if parsed.valid() == false {
+		err = server.fail( c , fiber.StatusBadRequest , parsed.id() , codeInvalidRequest , "invalid request" )
 		return
 	}
 	// A notification (no id) gets no answer, only an acknowledgement. The
 	// ones a client sends -- initialized, cancelled -- need nothing from a
 	// stateless server, so they are all accepted and dropped.
-	if len( message.ID ) == 0 {
+	if parsed.notification() {
 		err = c.SendStatus( fiber.StatusAccepted )
 		return
 	}
-	if bytes.Equal( message.ID , []byte( "null" ) ) {
-		err = server.fail( c , fiber.StatusBadRequest , nil , codeInvalidRequest , "id must not be null" )
+	id := parsed.id()
+	if idAllowed( id ) == false {
+		err = server.fail( c , fiber.StatusBadRequest , nil , codeInvalidRequest , "id must be a string or a number" )
 		return
 	}
+	// Every method takes an object, or nothing, for params.
+	params , is_object := object( parsed.fields[ "params" ] )
+	if is_object == false {
+		err = server.fail( c , fiber.StatusOK , id , codeInvalidParams , "params must be an object" )
+		return
+	}
+	method := parsed.method()
 
 	actor := security.ActorFrom( c )
 	var result any
 	var call_err error
-	switch message.Method {
+	switch method {
 	case "initialize":
-		result , call_err = server.initialize( message.Params )
+		result , call_err = server.initialize( c , params )
 	case "ping":
 		result = fiber.Map{}
 	case "tools/list":
 		result = fiber.Map{ "tools": server.visible( actor ) }
 	case "tools/call":
-		result , call_err = server.call( c , actor , message.Params )
+		result , call_err = server.call( c , actor , params )
 	default:
-		call_err = &rpcError{ Code: codeMethodNotFound , Message: "method not found: " + message.Method }
+		call_err = &rpcError{ Code: codeMethodNotFound , Message: "method not found: " + method }
 	}
 	if call_err != nil {
 		var rpc_err *rpcError
 		if errors.As( call_err , &rpc_err ) == false {
-			log.Printf( "[mcp] %s: %v" , message.Method , call_err )
+			log.Printf( "[mcp] %s: %v" , method , call_err )
 			rpc_err = &rpcError{ Code: codeInternalError , Message: "internal error" }
 		}
-		err = server.fail( c , fiber.StatusOK , message.ID , rpc_err.Code , rpc_err.Message )
+		err = server.fail( c , fiber.StatusOK , id , rpc_err.Code , rpc_err.Message )
 		return
 	}
-	err = c.JSON( response{ JSONRPC: "2.0" , ID: message.ID , Result: result } )
+	err = c.JSON( response{ JSONRPC: "2.0" , ID: id , Result: result } )
 	return
 }
 
@@ -192,17 +196,15 @@ func supported( version string ) ( result bool ) {
 
 // initialize negotiates the revision: the client's if we know it, otherwise
 // our newest, and the client decides whether it can live with that.
-func ( server *Server ) initialize( params json.RawMessage ) ( result any , err error ) {
+func ( server *Server ) initialize( c fiber.Ctx , params json.RawMessage ) ( result any , err error ) {
+	// A protocolVersion that is not a string is one we do not know.
 	var body struct {
-		ProtocolVersion string `json:"protocolVersion"`
+		ProtocolVersion any `json:"protocolVersion"`
 	}
-	if len( params ) > 0 && json.Unmarshal( params , &body ) != nil {
-		err = &rpcError{ Code: codeInvalidParams , Message: "invalid initialize params" }
-		return
-	}
+	json.Unmarshal( params , &body )
 	version := SupportedVersions[ 0 ]
-	if supported( body.ProtocolVersion ) {
-		version = body.ProtocolVersion
+	if asked , is_string := body.ProtocolVersion.( string ) ; is_string && supported( asked ) {
+		version = asked
 	}
 	result = fiber.Map{
 		"protocolVersion": version,
@@ -211,6 +213,9 @@ func ( server *Server ) initialize( params json.RawMessage ) ( result any , err 
 		// never changes under one.
 		"capabilities": fiber.Map{ "tools": fiber.Map{ "listChanged": false } },
 		"serverInfo":   fiber.Map{ "name": server.Name , "version": server.Version },
+	}
+	if server.Instructions != nil {
+		if text := server.Instructions( c ); text != "" { result.( fiber.Map )[ "instructions" ] = text }
 	}
 	return
 }
@@ -224,6 +229,11 @@ func ( server *Server ) call( c fiber.Ctx , actor *security.Actor , params json.
 		err = &rpcError{ Code: codeInvalidParams , Message: "tools/call needs a tool name" }
 		return
 	}
+	arguments , is_object := object( body.Arguments )
+	if is_object == false {
+		err = &rpcError{ Code: codeInvalidParams , Message: "arguments must be an object" }
+		return
+	}
 	tool := server.by_name[ body.Name ]
 	// An admin tool asked for by a user-scoped key answers exactly like a
 	// tool that does not exist: it was never listed to that key, and saying
@@ -233,7 +243,7 @@ func ( server *Server ) call( c fiber.Ctx , actor *security.Actor , params json.
 		return
 	}
 
-	value , tool_err := tool.Call( &Call{ Ctx: c , Actor: actor , Args: body.Arguments } )
+	value , tool_err := tool.Call( &Call{ Ctx: c , Actor: actor , Args: arguments } )
 	if tool_err != nil {
 		var invalid *invalidArgs
 		var refused *Refusal

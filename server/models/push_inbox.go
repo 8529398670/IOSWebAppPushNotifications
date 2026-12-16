@@ -301,7 +301,7 @@ func DeleteInboxItem( store *db.Store , user_id uint64 , item_id string ) ( err 
 
 func RestoreInboxItem( store *db.Store , user_id uint64 , item_id string ) ( err error ) {
 	err = updateInboxItem( store , user_id , item_id , func( item *InboxItem ) ( mutate_err error ) {
-		mutate_err = item.unmarkDeleted( user_id , false )
+		mutate_err = item.unmarkDeleted( user_id , false , 0 )
 		return
 	} )
 	return

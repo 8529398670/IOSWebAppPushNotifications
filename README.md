@@ -13,6 +13,8 @@ There is no native app and no App Store involved. iPB is a Go web server and a H
 - **Muting:** each person can mute any app. Muted messages still reach the inbox, but no push is sent.
 - **Groups:** the creator picks the members, and any member can leave.
 
+- **Instances:** one server can hold several separate groups of people. Each has its own people, apps, groups and messages, and an app token only works in the instance that made it.
+
 ## Running it
 
 iPhones need public HTTPS for both install and push, so localhost is only good for working on the UI.
@@ -41,7 +43,7 @@ Build self-contained binaries with the frontend compiled in:
 scripts/build.sh
 ```
 
-Everything is configured in `config/config.yaml`, and nothing reads environment variables. The first run writes that file along with `config/secret.key`. Before testing on a phone, set `server.public_url` to your HTTPS address. Back up `secret.key` and the app directory together, because the data can't be read without the key.
+Everything is configured in `config/config.yaml`, and nothing reads environment variables. The first run writes that file along with `config/secret.key`. Data lives in `~/.config/ipb/`: `control.db` for the owner, and one directory per instance under `instances/`. Before testing on a phone, set `server.public_url` to your HTTPS address. Back up `secret.key` and the app directory together, because the data can't be read without the key.
 
 Other admin commands go through `scripts/run.sh manage`, for example:
 
@@ -83,7 +85,7 @@ The API takes JSON or a form and uses Pushover's field names, and it's also avai
 | 1 | Sent with `Urgency: high` |
 | 2 | Re-sent until acknowledged |
 
-The full API is described in `config/openapi.json`, and a running server serves it at `/api/openapi.json`.
+The full API is described in `config/api.md`, and a running server shows it at `/docs/api`.
 
 ## iOS limits
 
@@ -134,7 +136,7 @@ None of this is built. These notes were written from memory in November 2026, so
 | `server/push/` | Push delivery queue and retries |
 | `server/encryption/webpush.go` | Web Push encryption |
 | `server/models/` | Stored records |
-| `static/` | Frontend and service worker (`sw.js`) |
+| `static/` | Frontend and service worker (`sw.js`). `static/icon.png` is the app icon, made from `misc/icon/icon.svg` |
 | `config/` | Settings, UI text (`language.yaml`) and the API definition |
 | `scripts/`, `docker/` | Run, sign-in, build and Docker scripts |
 

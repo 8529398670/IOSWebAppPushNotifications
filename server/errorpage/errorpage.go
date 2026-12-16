@@ -27,14 +27,19 @@ const template = `<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light" />
-  <title>%TITLE%</title>
-  <link rel="icon" href="/favicon.ico" />
+  <title>%TAB%</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="icon" href="/favicon.ico" sizes="48x48" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/site.webmanifest" />
+  <script src="/js/brand.js"></script>
   <script src="/js/theme.js"></script>
   <link rel="stylesheet" href="/vendor/bootstrap.min.css" />
   <link rel="stylesheet" href="/css/style.css" />
 </head>
 <body>
   <main class="container py-5 text-center">
+    <img class="app-brand-mark app-brand-mark-lg mb-4" src="/icon.svg" alt="" width="64" height="64" />
     <h1 class="h3">%TITLE%</h1>
     <p class="text-body-secondary">%MESSAGE%</p>%REFERENCE%
     <a class="btn btn-primary" href="/">%HOME%</a>
@@ -95,11 +100,22 @@ func ( pages *Pages ) Render( status int , reference string ) ( body string ) {
 		reference_line = "\n    <p class=\"small text-body-secondary\">" + html.EscapeString( text ) + "</p>"
 	}
 	body = strings.NewReplacer(
+		"%TAB%" , html.EscapeString( tab( pages.lang , pages.lang.Get( "error_page." + name + "_title" ) ) ),
 		"%TITLE%" , html.EscapeString( pages.lang.Get( "error_page." + name + "_title" ) ),
 		"%MESSAGE%" , html.EscapeString( pages.lang.Get( "error_page." + name + "_message" ) ),
 		"%REFERENCE%" , reference_line,
 		"%HOME%" , html.EscapeString( pages.lang.Get( "error_page.home" ) ),
 	).Replace( template )
+	return
+}
+
+// tab is the browser tab's text: the page and the app, as every screen
+// names itself (nav.page_title in language.yaml).
+func tab( lang *language.Language , title string ) ( result string ) {
+	result = title
+	format := lang.Get( "nav.page_title" )
+	if format == "" || strings.Contains( format , "{screen}" ) == false { return }
+	result = strings.NewReplacer( "{screen}" , title , "{app}" , lang.Get( "app.title" ) ).Replace( format )
 	return
 }
 

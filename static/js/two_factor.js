@@ -1,5 +1,5 @@
 // Two-factor sign-in: the step that asks for a code during any sign-in, and
-// the panel where a person turns it on or off. The server decides when a code
+// the card on the Account screen where a person turns it on or off. The server decides when a code
 // is needed; a sign-in call answers { two_factor: true, challenge } instead of
 // signing in, and that is the only signal this file acts on.
 const TwoFactor = {
@@ -31,12 +31,12 @@ const TwoFactor = {
       window.location.replace( "/" );
     } catch ( error ) {
       if ( error.message === "challenge_invalid" ) {
-        window.location.replace( "/?login=expired" );
+        window.location.replace( "/signed-out/expired" );
         return;
       }
       input.value = "";
+      App.showFieldError( error.message , { two_factor_wrong: "two-factor-step-code" } );
       input.focus();
-      App.showError( error.message );
     }
   },
 
@@ -44,9 +44,13 @@ const TwoFactor = {
 
   init( me ) {
     this.me = me;
-    if ( !me.two_factor_enabled || me.auth !== "session" ) return;
+    if ( me.two_factor_enabled && me.auth === "session" && App.isSeat( me ) ) {
+      Dom.show( Dom.get( "two-factor-seat-panel" ) , true );
+      return;
+    }
+    if ( !me.two_factor_enabled || me.auth !== "session" || App.isSeat( me ) ) return;
     Dom.show( Dom.get( "two-factor-panel" ) , true );
-    Dom.get( "two-factor-start-button" ).addEventListener( "click" , this.onStart.bind( this ) );
+    Dom.onPress( Dom.get( "two-factor-start-button" ) , this.onStart.bind( this ) );
     Dom.onSubmit( Dom.get( "two-factor-confirm-form" ) , this.onConfirm.bind( this ) );
     Dom.onSubmit( Dom.get( "two-factor-disable-form" ) , this.onDisable.bind( this ) );
     Dom.get( "two-factor-recovery-copy" ).addEventListener( "click" , () => Dom.copy( Dom.get( "two-factor-recovery-codes" ) ) );
@@ -103,7 +107,7 @@ const TwoFactor = {
       this.show( "recovery" );
       Password.render();
     } catch ( error ) {
-      App.showError( error.message );
+      App.showFieldError( error.message , { two_factor_wrong: "two-factor-code" } );
     }
   },
 
@@ -118,7 +122,7 @@ const TwoFactor = {
       Password.render();
       Dom.toast( I18n.get( "ui.saved" ) , "ok" );
     } catch ( error ) {
-      App.showError( error.message );
+      App.showFieldError( error.message , { two_factor_wrong: "two-factor-disable-code" } );
     }
   },
 };

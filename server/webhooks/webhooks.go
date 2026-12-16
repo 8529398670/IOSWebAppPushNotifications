@@ -4,7 +4,9 @@
 // returns; the webhooks job sends them. So a slow or dead receiver never holds
 // up a request, and a restart loses nothing. Delivery is at least once: a crash
 // between the send and writing down that it worked sends it again, so a
-// receiver dedupes on the delivery id.
+// receiver dedupes on the payload's "id", which stays the same through retries
+// and through a resend. The X-Webhook-Delivery header is a new value for a
+// resend, so it is not the thing to dedupe on.
 //
 // This is the only code in the template that calls an address someone typed,
 // which makes it the one place a server-side request forgery could start. The
@@ -30,6 +32,7 @@ import (
 
 	config "ipb/server/config"
 	db "ipb/server/db"
+	instances "ipb/server/instances"
 	encryption "ipb/server/encryption"
 	models "ipb/server/models"
 )
@@ -123,25 +126,34 @@ func Sign( secret string , timestamp int64 , body string ) ( header string ) {
 // Dispatcher is the outbox's two ends. A nil *Dispatcher drops events, so code
 // that emits needs no check and a test app needs no sender.
 type Dispatcher struct {
-	store    *db.Store
-	settings *config.Holder
+	// Instances is every database that may hold webhooks: control.db for the
+	// container's own events (a job failing), and each instance for its own.
+	// An event goes only to the endpoints of the database it happened in.
+	instances *instances.Manager
+	settings  *config.Holder
 	// Nudge asks for a run now rather than at the next interval. main.go sets
 	// it; the job may already be running, in which case the next run gets it.
 	Nudge func()
 }
 
-func New( store *db.Store , settings *config.Holder ) ( dispatcher *Dispatcher ) {
-	dispatcher = &Dispatcher{ store: store , settings: settings }
+func New( manager *instances.Manager , settings *config.Holder ) ( dispatcher *Dispatcher ) {
+	dispatcher = &Dispatcher{ instances: manager , settings: settings }
 	return
 }
 
 // Emit queues an event for every endpoint that wants it. data is ids and names
 // only: it leaves the server. A failure here is reported and goes no further,
 // since whatever just happened did happen, and the caller's work is done.
-func ( dispatcher *Dispatcher ) Emit( event string , data map[string]any ) {
+func ( dispatcher *Dispatcher ) Emit( store *db.Store , event string , data map[string]any ) {
+	dispatcher.EmitAs( store , nil , event , data )
+}
+
+// EmitAs is Emit saying who did it (portal contract v3): actor is
+// logs.Actor.Fields, and goes in the payload as "actor".
+func ( dispatcher *Dispatcher ) EmitAs( store *db.Store , actor map[string]any , event string , data map[string]any ) {
 	if dispatcher == nil { return }
 	if dispatcher.settings.Get().Webhooks.Enabled == false { return }
-	queued , err := models.EnqueueWebhookEvent( dispatcher.store , event , data )
+	queued , err := models.EnqueueWebhookEventAs( store , event , data , actor )
 	if err != nil {
 		log.Printf( "[webhooks] could not queue %s: %v" , event , err )
 		return
@@ -152,15 +164,15 @@ func ( dispatcher *Dispatcher ) Emit( event string , data map[string]any ) {
 }
 
 // SendTest queues a test event for one endpoint.
-func ( dispatcher *Dispatcher ) SendTest( hook *models.Webhook ) ( err error ) {
-	if err = models.EnqueueWebhookTest( dispatcher.store , hook ); err != nil { return }
+func ( dispatcher *Dispatcher ) SendTest( store *db.Store , hook *models.Webhook ) ( err error ) {
+	if err = models.EnqueueWebhookTest( store , hook ); err != nil { return }
 	dispatcher.nudge()
 	return
 }
 
 // Resend queues a failed delivery again. See models.ResendWebhookDelivery.
-func ( dispatcher *Dispatcher ) Resend( webhook_id string , delivery_id string ) ( err error ) {
-	if err = models.ResendWebhookDelivery( dispatcher.store , webhook_id , delivery_id ); err != nil { return }
+func ( dispatcher *Dispatcher ) Resend( store *db.Store , webhook_id string , delivery_id string ) ( err error ) {
+	if err = models.ResendWebhookDelivery( store , webhook_id , delivery_id ); err != nil { return }
 	dispatcher.nudge()
 	return
 }
@@ -251,26 +263,42 @@ func send( http_client *http.Client , hook *models.Webhook , secret string , del
 // Run is the job: send what is due and write down how each went. Only trouble
 // with the database fails the run. A receiver being down is what the retries
 // are for, and shows on the delivery.
+//
+// It runs once for control.db and once per active instance (spec INST-9): one
+// database's trouble is reported and the others still send.
 func ( dispatcher *Dispatcher ) Run() ( note string , err error ) {
 	cfg := dispatcher.settings.Get()
 	if cfg.Webhooks.Enabled == false {
 		note = "switched off"
 		return
 	}
-	due , err := models.DueWebhookDeliveries( dispatcher.store , time.Now().UTC() , sendsPerRun )
-	if err != nil { return }
-	if len( due ) == 0 {
+	http_client := client( cfg.Webhooks )
+	sent , failed := 0 , 0
+	failures := dispatcher.instances.EachScope( func( scope string , store *db.Store ) ( run_err error ) {
+		store_sent , store_failed , run_err := sendDue( store , http_client , cfg )
+		sent , failed = sent + store_sent , failed + store_failed
+		return
+	} )
+	for scope , failure := range failures {
+		err = errors.Join( err , fmt.Errorf( "%s: %w" , scope , failure ) )
+	}
+	if sent == 0 && failed == 0 && err == nil {
 		note = "nothing to send"
 		return
 	}
+	note = fmt.Sprintf( "sent %d, failed %d" , sent , failed )
+	return
+}
 
-	http_client := client( cfg.Webhooks )
+// sendDue sends one database's due deliveries.
+func sendDue( store *db.Store , http_client *http.Client , cfg *config.Config ) ( sent int , failed int , err error ) {
+	due , err := models.DueWebhookDeliveries( store , time.Now().UTC() , sendsPerRun )
+	if err != nil || len( due ) == 0 { return }
 	hooks := map[string]*models.Webhook{}
-	sent , failed := 0 , 0
 	for _ , delivery := range due {
 		hook , known := hooks[ delivery.WebhookID ]
 		if known == false {
-			loaded , get_err := models.GetWebhook( dispatcher.store , delivery.WebhookID )
+			loaded , get_err := models.GetWebhook( store , delivery.WebhookID )
 			if get_err != nil && errors.Is( get_err , db.ErrNotFound ) == false {
 				err = get_err
 				return
@@ -278,17 +306,16 @@ func ( dispatcher *Dispatcher ) Run() ( note string , err error ) {
 			hook = loaded
 			hooks[ delivery.WebhookID ] = hook
 		}
-		status , failure , retry := attempt( http_client , cfg , hook , delivery )
+		status , failure , retry := attempt( store , http_client , cfg , hook , delivery )
 		if failure == "" { sent += 1 } else { failed += 1 }
-		if err = models.RecordWebhookAttempt( dispatcher.store , delivery.ID , status , failure , retry ); err != nil { return }
+		if err = models.RecordWebhookAttempt( store , delivery.ID , status , failure , retry ); err != nil { return }
 	}
-	note = fmt.Sprintf( "sent %d, failed %d" , sent , failed )
 	return
 }
 
 // attempt decides whether a delivery can go at all, then sends it. retry is
 // false for a failure that waiting will not fix.
-func attempt( http_client *http.Client , cfg *config.Config , hook *models.Webhook , delivery *models.WebhookDelivery ) ( status int , failure string , retry bool ) {
+func attempt( store *db.Store , http_client *http.Client , cfg *config.Config , hook *models.Webhook , delivery *models.WebhookDelivery ) ( status int , failure string , retry bool ) {
 	if hook == nil || hook.Deleted() || hook.Enabled == false {
 		failure = "the endpoint is off"
 		return
@@ -297,7 +324,7 @@ func attempt( http_client *http.Client , cfg *config.Config , hook *models.Webho
 		failure = check_err.Error()
 		return
 	}
-	secret , open_err := models.OpenWebhookSecret( hook , cfg.SecretKey )
+	secret , open_err := models.OpenWebhookSecret( store , hook )
 	if open_err != nil {
 		failure = "the signing secret could not be read"
 		return

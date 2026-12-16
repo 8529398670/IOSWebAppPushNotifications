@@ -1,12 +1,14 @@
 package routes
 
 import (
+	bytes "bytes"
+	fs "io/fs"
 	url "net/url"
-	strings "strings"
 	time "time"
 
 	fiber "github.com/gofiber/fiber/v3"
 
+	apidoc "ipb/server/apidoc"
 	encryption "ipb/server/encryption"
 	logs "ipb/server/logs"
 	models "ipb/server/models"
@@ -14,66 +16,36 @@ import (
 	security "ipb/server/security"
 )
 
+// Notifications: devices, keys, and getting iPB onto a Home Screen. The apps,
+// groups, inbox and send routes are in their own files.
+//
+// Changing anything here takes a browser session. A script's way in is the send
+// route and nothing else.
+
 // testPushTTL is how long a push service holds a test it cannot deliver.
 const testPushTTL = time.Hour
 
-// registerPush puts the signed-in notification routes on the /api group.
-// Changing anything takes a browser session. A script's way in is the send
-// route and nothing else.
-func ( handlers *Handlers ) registerPush( account fiber.Router ) {
-	session := handlers.Guard.RequireSession
+// installPrefix is where an install link opens. /i/ is an instance's sign-in
+// address. server/logs/redact.go keeps what follows it out of the log.
+const installPrefix = "/install/"
 
-	account.Get( "/push/key" , handlers.GetPushKey )
-	account.Get( "/push/me" , handlers.GetPushMe )
-	account.Post( "/push/subscribe" , session , handlers.SubscribePush )
-	account.Post( "/push/unsubscribe" , session , handlers.UnsubscribePush )
-	account.Post( "/push/test" , session , handlers.SendTestPush )
-	account.Post( "/push/rotate-key" , session , handlers.RotateMyKey )
-	// This is a login link, so only a person may ask for one.
-	account.Post( "/push/install-link" , session , handlers.CreateInstallLink )
-	account.Post( "/push/devices/:device_id/delete" , session , handlers.DeleteDevice )
+// plainManifest is the line every page links the manifest with (index.html).
+const plainManifest = `href="/manifest.webmanifest"`
 
-	account.Get( "/apps" , handlers.ListApps )
-	account.Post( "/apps" , session , handlers.CreateApp )
-	account.Post( "/apps/:app_id/rename" , session , handlers.RenameApp )
-	account.Post( "/apps/:app_id/rotate-token" , session , handlers.RotateAppToken )
-	account.Post( "/apps/:app_id/delete" , session , handlers.DeleteApp )
-	account.Post( "/apps/:app_id/restore" , session , handlers.RestoreApp )
-	account.Post( "/apps/:app_id/mute" , session , handlers.MuteApp )
-	account.Get( "/apps/:app_id/icon" , handlers.GetAppMedia( models.MediaIcon ) )
-	account.Get( "/apps/:app_id/sound" , handlers.GetAppMedia( models.MediaSound ) )
-	account.Post( "/apps/:app_id/icon" , session , handlers.PutAppIcon )
-	account.Post( "/apps/:app_id/sound" , session , handlers.PutAppSound )
-
-	account.Get( "/groups" , handlers.ListGroups )
-	account.Post( "/groups" , session , handlers.CreateGroup )
-	account.Post( "/groups/:group_id/update" , session , handlers.UpdateGroup )
-	account.Post( "/groups/:group_id/leave" , session , handlers.LeaveGroup )
-	account.Post( "/groups/:group_id/rotate-key" , session , handlers.RotateGroupKey )
-	account.Post( "/groups/:group_id/delete" , session , handlers.DeleteGroup )
-	account.Post( "/groups/:group_id/restore" , session , handlers.RestoreGroup )
-
-	account.Get( "/inbox" , handlers.ListInbox )
-	account.Get( "/inbox/unread" , handlers.GetInboxUnread )
-	account.Get( "/inbox/stream" , session , handlers.StreamInbox )
-	account.Post( "/inbox/read-all" , session , handlers.ReadAllInbox )
-	account.Post( "/inbox/:item_id/read" , session , handlers.ReadInboxItem )
-	account.Post( "/inbox/:item_id/delete" , session , handlers.DeleteInboxItem )
-	account.Post( "/inbox/:item_id/restore" , session , handlers.RestoreInboxItem )
-
-	account.Get( "/admin/recipient-keys" , handlers.Guard.RequireAdmin , handlers.ListRecipientKeys )
-}
-
-// ShowInstallPage is the app itself, at an address whose relative manifest href
-// finds the manifest carrying this link's sign-in. Nothing is redeemed by
-// opening it, for the same reason as ShowLoginPage.
+// ShowInstallPage is the app itself, linking the manifest that carries this
+// link's sign-in. Nothing is redeemed by opening it, for the same reason as
+// ShowLoginPage.
 func ( handlers *Handlers ) ShowInstallPage( c fiber.Ctx ) ( err error ) {
-	if strings.HasSuffix( c.Path() , "/" ) == false {
-		err = c.Redirect().Status( fiber.StatusFound ).To( c.Path() + "/" )
+	page , read_err := fs.ReadFile( handlers.Static.FS() , "index.html" )
+	if read_err != nil {
+		err = serverError( c , read_err )
 		return
 	}
+	own_manifest := `href="` + installPrefix + url.PathEscape( c.Params( "credential" ) ) + `/manifest.webmanifest"`
 	c.Set( fiber.HeaderReferrerPolicy , "no-referrer" )
-	err = handlers.Static.ServeIndex( c )
+	c.Set( fiber.HeaderCacheControl , "no-store, private" )
+	c.Set( fiber.HeaderContentType , fiber.MIMETextHTMLCharsetUTF8 )
+	err = c.Send( bytes.Replace( page , []byte( plainManifest ) , []byte( own_manifest ) , 1 ) )
 	return
 }
 
@@ -98,265 +70,268 @@ func ( handlers *Handlers ) GetManifest( c fiber.Ctx ) ( err error ) {
 		"theme_color":      "#ffffff",
 		"background_color": "#ffffff",
 		"icons": []fiber.Map{
-			{ "src": "/icons/icon-192.png" , "sizes": "192x192" , "type": "image/png" , "purpose": "any" },
-			{ "src": "/icons/icon-512.png" , "sizes": "512x512" , "type": "image/png" , "purpose": "any" },
+			{ "src": "/icon-192.png" , "sizes": "192x192" , "type": "image/png" , "purpose": "any" },
+			{ "src": "/icon-512.png" , "sizes": "512x512" , "type": "image/png" , "purpose": "any" },
 		},
 	} , "application/manifest+json" )
 	return
 }
 
-// GetPushKey is the public half of the VAPID pair, which a browser needs in
+type pushKeyReply struct {
+	PublicKey string `json:"public_key" jsonschema_description:"The VAPID public key, for pushManager.subscribe."`
+}
+
+// getPushKey is the public half of the VAPID pair, which a browser needs in
 // order to subscribe.
-func ( handlers *Handlers ) GetPushKey( c fiber.Ctx ) ( err error ) {
-	public_key , _ , key_err := models.LoadVAPIDKeys( handlers.Store , handlers.cfg().SecretKey )
-	if key_err != nil {
-		err = serverError( c , key_err )
-		return
-	}
-	err = c.JSON( fiber.Map{ "public_key": public_key } )
+//
+// @route("GET /api/push/key", summary="The key a browser subscribes with",
+//     tag="Notifications", mcp_http="Only a browser's pushManager.subscribe can use it.",
+// )
+func ( handlers *Handlers ) getPushKey( c fiber.Ctx , in *apidoc.None ) ( reply *pushKeyReply , err error ) {
+	public_key , _ , err := models.LoadVAPIDKeys( handlers.store( c ) )
+	if err != nil { return }
+	reply = &pushKeyReply{ PublicKey: public_key }
 	return
 }
 
 // deviceRow picks the fields by hand: an endpoint is a credential for reaching
 // that device, so it never goes back to a page.
-func deviceRow( subscription *models.PushSubscription ) ( row fiber.Map ) {
-	row = fiber.Map{
-		"id":         subscription.ID,
-		"user_agent": subscription.UserAgent,
-		"created_at": subscription.CreatedAt,
+type deviceRow struct {
+	ID        string    `json:"id"`
+	UserAgent string    `json:"user_agent"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func ( deviceRow ) APIName() ( name string ) { name = "Device"; return }
+
+type pushMeReply struct {
+	UserKey string      `json:"user_key" jsonschema_description:"What a send's user field takes to reach you. It cannot send by itself."`
+	Devices []deviceRow `json:"devices"`
+}
+
+// getPushMe is the Notifications screen: this person's key and devices.
+//
+// @route("GET /api/push/me", summary="Your user key and devices",
+//     tag="Notifications",
+//     description="The key a send's user field takes to reach you, and the phones and browsers that get your "
+//         "notifications.",
+//     mcp="push_me", read_only=True,
+// )
+func ( handlers *Handlers ) getPushMe( c fiber.Ctx , in *apidoc.None ) ( reply *pushMeReply , err error ) {
+	user_id := security.UserFrom( c ).ID
+	prefs , err := models.GetPushPrefs( handlers.store( c ) , user_id )
+	if err != nil { return }
+	subscriptions , err := models.PushSubscriptionsFor( handlers.store( c ) , user_id )
+	if err != nil { return }
+	devices := []deviceRow{}
+	for _ , subscription := range subscriptions {
+		devices = append( devices , deviceRow{ ID: subscription.ID , UserAgent: subscription.UserAgent , CreatedAt: subscription.CreatedAt } )
 	}
+	reply = &pushMeReply{ UserKey: prefs.UserKey , Devices: devices }
 	return
 }
 
-// GetPushMe is the Notifications screen: this person's key and devices.
-func ( handlers *Handlers ) GetPushMe( c fiber.Ctx ) ( err error ) {
-	user_id := security.UserFrom( c ).ID
-	prefs , prefs_err := models.GetPushPrefs( handlers.Store , user_id )
-	if prefs_err != nil {
-		err = serverError( c , prefs_err )
-		return
-	}
-	subscriptions , list_err := models.PushSubscriptionsFor( handlers.Store , user_id )
-	if list_err != nil {
-		err = serverError( c , list_err )
-		return
-	}
-	devices := []fiber.Map{}
-	for _ , subscription := range subscriptions {
-		devices = append( devices , deviceRow( subscription ) )
-	}
-	err = c.JSON( fiber.Map{ "user_key": prefs.UserKey , "devices": devices } )
-	return
+type subscriptionKeys struct {
+	P256dh string `json:"p256dh"`
+	Auth   string `json:"auth"`
 }
 
 type subscribeRequest struct {
-	CSRFToken string `json:"csrf_token"`
-	Endpoint  string `json:"endpoint"`
-	Keys      struct {
-		P256dh string `json:"p256dh"`
-		Auth   string `json:"auth"`
-	} `json:"keys"`
+	Endpoint string           `json:"endpoint"`
+	Keys     subscriptionKeys `json:"keys"`
 }
 
-// SubscribePush stores what a browser got from pushManager.subscribe.
-func ( handlers *Handlers ) SubscribePush( c fiber.Ctx ) ( err error ) {
-	var body subscribeRequest
-	if c.Bind().JSON( &body ) != nil {
-		err = badRequest( c , "malformed request body" )
-		return
-	}
-	if handlers.Guard.CheckCSRF( c , body.CSRFToken ) == false {
-		err = forbidden( c , "invalid csrf token" )
-		return
-	}
-	if push.AllowedEndpoint( body.Endpoint ) == false {
-		err = badRequest( c , "that is not a known push service" )
+// subscribePush stores what a browser got from pushManager.subscribe.
+//
+// @route("POST /api/push/subscribe", summary="Turn notifications on for this device",
+//     tag="Notifications", access=SESSION_ONLY,
+// )
+func ( handlers *Handlers ) subscribePush( c fiber.Ctx , in *subscribeRequest ) ( reply *okReply , err error ) {
+	if push.AllowedEndpoint( in.Endpoint ) == false {
+		err = refuse( fiber.StatusBadRequest , "that is not a known push service" )
 		return
 	}
 	// Sealing a test message is the real check of the keys.
-	if _ , seal_err := encryption.WebPushEncrypt( []byte( "check" ) , body.Keys.P256dh , body.Keys.Auth ); seal_err != nil {
-		err = badRequest( c , "those subscription keys are not valid" )
+	if _ , seal_err := encryption.WebPushEncrypt( []byte( "check" ) , in.Keys.P256dh , in.Keys.Auth ); seal_err != nil {
+		err = refuse( fiber.StatusBadRequest , "those subscription keys are not valid" )
 		return
 	}
 	subscription := &models.PushSubscription{
 		UserID:    security.UserFrom( c ).ID,
-		Endpoint:  body.Endpoint,
-		P256dh:    body.Keys.P256dh,
-		Auth:      body.Keys.Auth,
+		Endpoint:  in.Endpoint,
+		P256dh:    in.Keys.P256dh,
+		Auth:      in.Keys.Auth,
 		UserAgent: logs.Truncate( c.Get( fiber.HeaderUserAgent ) , models.SubscriptionUserAgentMax ),
 	}
-	if save_err := models.SavePushSubscription( handlers.Store , subscription ); save_err != nil {
-		err = serverError( c , save_err )
-		return
-	}
+	if err = models.SavePushSubscription( handlers.store( c ) , subscription ); err != nil { return }
 	handlers.audit( c , logs.KindAdmin , "device subscribed" , nil )
-	err = c.JSON( fiber.Map{ "ok": true } )
+	reply = &okReply{ Ok: true }
 	return
 }
 
 type unsubscribeRequest struct {
-	CSRFToken string `json:"csrf_token"`
-	Endpoint  string `json:"endpoint"`
+	Endpoint string `json:"endpoint"`
 }
 
-// UnsubscribePush is signing out on a device: it stops pushes to it.
-func ( handlers *Handlers ) UnsubscribePush( c fiber.Ctx ) ( err error ) {
-	var body unsubscribeRequest
-	if c.Bind().JSON( &body ) != nil {
-		err = badRequest( c , "malformed request body" )
-		return
-	}
-	if handlers.Guard.CheckCSRF( c , body.CSRFToken ) == false {
-		err = forbidden( c , "invalid csrf token" )
-		return
-	}
-	err = handlers.removeDevice( c , models.SubscriptionID( body.Endpoint ) )
+// unsubscribePush is signing out on a device: it stops pushes to it.
+//
+// @route("POST /api/push/unsubscribe", summary="Turn notifications off for this device",
+//     tag="Notifications", access=SESSION_ONLY, errors=(404,),
+// )
+func ( handlers *Handlers ) unsubscribePush( c fiber.Ctx , in *unsubscribeRequest ) ( reply *okReply , err error ) {
+	reply , err = handlers.removeDevice( c , models.SubscriptionID( in.Endpoint ) )
 	return
 }
 
-type csrfOnly struct {
-	CSRFToken string `json:"csrf_token"`
+type deviceIDPath struct {
+	DeviceID string `json:"device_id" path:"device_id" jsonschema_description:"The device's id, from GET /api/push/me."`
 }
 
-// checkedCSRF decodes a body that carries only the token. ok false means the
-// answer has been written.
-func ( handlers *Handlers ) checkedCSRF( c fiber.Ctx ) ( ok bool , err error ) {
-	var body csrfOnly
-	if c.Bind().JSON( &body ) != nil {
-		err = badRequest( c , "malformed request body" )
-		return
-	}
-	if handlers.Guard.CheckCSRF( c , body.CSRFToken ) == false {
-		err = forbidden( c , "invalid csrf token" )
-		return
-	}
-	ok = true
+// @route("POST /api/push/devices/{device_id}/delete", summary="Stop notifications to one of your devices",
+//     tag="Notifications", access=SESSION_ONLY,
+// )
+func ( handlers *Handlers ) deleteDevice( c fiber.Ctx , in *deviceIDPath ) ( reply *okReply , err error ) {
+	reply , err = handlers.removeDevice( c , in.DeviceID )
 	return
 }
 
-// DeleteDevice removes one of the caller's own devices.
-func ( handlers *Handlers ) DeleteDevice( c fiber.Ctx ) ( err error ) {
-	ok , err := handlers.checkedCSRF( c )
-	if ok == false { return }
-	err = handlers.removeDevice( c , strings.Clone( c.Params( "device_id" ) ) )
-	return
-}
-
-func ( handlers *Handlers ) removeDevice( c fiber.Ctx , device_id string ) ( err error ) {
-	found , get_err := models.GetPushSubscription( handlers.Store , device_id )
+func ( handlers *Handlers ) removeDevice( c fiber.Ctx , device_id string ) ( reply *okReply , err error ) {
+	found , get_err := models.GetPushSubscription( handlers.store( c ) , device_id )
 	if get_err != nil || found.UserID != security.UserFrom( c ).ID {
-		err = notFound( c , "no such device" )
+		err = refuse( fiber.StatusNotFound , "no such device" )
 		return
 	}
-	if delete_err := models.DeletePushSubscription( handlers.Store , device_id ); delete_err != nil {
-		err = serverError( c , delete_err )
-		return
-	}
+	if err = models.DeletePushSubscription( handlers.store( c ) , device_id ); err != nil { return }
 	handlers.audit( c , logs.KindAdmin , "device removed" , nil )
-	err = c.JSON( fiber.Map{ "ok": true } )
+	reply = &okReply{ Ok: true }
 	return
 }
 
-// RotateMyKey replaces the caller's user key.
-func ( handlers *Handlers ) RotateMyKey( c fiber.Ctx ) ( err error ) {
-	ok , err := handlers.checkedCSRF( c )
-	if ok == false { return }
-	key , rotate_err := models.RotateUserKey( handlers.Store , security.UserFrom( c ).ID )
-	if rotate_err != nil {
-		err = serverError( c , rotate_err )
-		return
-	}
+type userKeyReply struct {
+	UserKey string `json:"user_key"`
+}
+
+// @route("POST /api/push/rotate-key", summary="Replace your user key",
+//     tag="Notifications", access=SESSION_ONLY,
+//     description="The old key stops working at once.",
+// )
+func ( handlers *Handlers ) rotateMyKey( c fiber.Ctx , in *apidoc.None ) ( reply *userKeyReply , err error ) {
+	key , err := models.RotateUserKey( handlers.store( c ) , security.UserFrom( c ).ID )
+	if err != nil { return }
 	handlers.audit( c , logs.KindAdmin , "user key rotated" , nil )
-	err = c.JSON( fiber.Map{ "user_key": key } )
+	reply = &userKeyReply{ UserKey: key }
 	return
 }
 
-// SendTestPush sends to the caller's own devices straight away and reports
+type testPushResult struct {
+	Status int    `json:"status" jsonschema_description:"What the push service answered, or 0 if it could not be reached."`
+	Reason string `json:"reason"`
+}
+
+type testPushReply struct {
+	Results []testPushResult `json:"results" jsonschema_description:"One per device."`
+}
+
+// sendTestPush sends to the caller's own devices straight away and reports
 // exactly what each push service said, which is what makes a refusal something
 // a person can see. It leaves nothing in the inbox.
-func ( handlers *Handlers ) SendTestPush( c fiber.Ctx ) ( err error ) {
-	ok , err := handlers.checkedCSRF( c )
-	if ok == false { return }
-	subscriptions , list_err := models.PushSubscriptionsFor( handlers.Store , security.UserFrom( c ).ID )
-	if list_err != nil {
-		err = serverError( c , list_err )
-		return
-	}
+//
+// @route("POST /api/push/test", summary="Send a test to your devices",
+//     tag="Notifications", access=SESSION_ONLY,
+// )
+func ( handlers *Handlers ) sendTestPush( c fiber.Ctx , in *apidoc.None ) ( reply *testPushReply , err error ) {
+	subscriptions , err := models.PushSubscriptionsFor( handlers.store( c ) , security.UserFrom( c ).ID )
+	if err != nil { return }
 	cfg := handlers.cfg()
-	public_key , private_key , key_err := models.LoadVAPIDKeys( handlers.Store , cfg.SecretKey )
-	if key_err != nil {
-		err = serverError( c , key_err )
-		return
-	}
-	payload , payload_err := push.Payload( push.Notification{
+	public_key , private_key , err := models.LoadVAPIDKeys( handlers.store( c ) )
+	if err != nil { return }
+	payload , err := push.Payload( push.Notification{
 		Title:    handlers.Language.Get( "app.title" ),
 		Body:     handlers.Language.Get( "notifications.test_body" ),
-		Navigate: cfg.URL + "/#notifications",
+		Navigate: cfg.URL + "/notifications",
 	} )
-	if payload_err != nil {
-		err = serverError( c , payload_err )
-		return
-	}
+	if err != nil { return }
 
 	sender := &push.Sender{ PublicKey: public_key , PrivateKey: private_key , Subject: cfg.Push.Subject , Client: push.NewClient() }
-	results := []fiber.Map{}
+	results := []testPushResult{}
 	for _ , subscription := range subscriptions {
 		result , send_err := sender.Send( subscription , payload , testPushTTL , "normal" )
 		if send_err != nil {
 			cause := push.Cause( send_err )
 			handlers.audit( c , logs.KindAdmin , "push send failed" , fiber.Map{ "cause": cause } )
-			results = append( results , fiber.Map{ "status": 0 , "reason": cause } )
+			results = append( results , testPushResult{ Reason: cause } )
 			continue
 		}
 		if result.Gone {
-			if delete_err := models.DeletePushSubscription( handlers.Store , subscription.ID ); delete_err != nil {
-				err = serverError( c , delete_err )
-				return
-			}
+			if err = models.DeletePushSubscription( handlers.store( c ) , subscription.ID ); err != nil { return }
 		}
-		results = append( results , fiber.Map{ "status": result.Status , "reason": result.Reason } )
+		results = append( results , testPushResult{ Status: result.Status , Reason: result.Reason } )
 	}
-	err = c.JSON( fiber.Map{ "results": results } )
+	reply = &testPushReply{ Results: results }
 	return
 }
 
-// CreateInstallLink makes the link a person opens in Safari to add iPB to their
+type installLinkReply struct {
+	InstallPath      string `json:"install_path"`
+	ExpiresInSeconds int    `json:"expires_in_seconds"`
+}
+
+// createInstallLink makes the link a person opens in Safari to add iPB to their
 // Home Screen. The credential signs the new install in, for an iOS that does
 // not carry Safari's cookies over, and it is a login, so it needs a session.
-func ( handlers *Handlers ) CreateInstallLink( c fiber.Ctx ) ( err error ) {
-	ok , err := handlers.checkedCSRF( c )
-	if ok == false { return }
+//
+// @route("POST /api/push/install-link", summary="Make a link for adding iPB to your Home Screen",
+//     tag="Notifications", access=SESSION_ONLY,
+//     description="It signs in as you, once.",
+// )
+func ( handlers *Handlers ) createInstallLink( c fiber.Ctx , in *apidoc.None ) ( reply *installLinkReply , err error ) {
 	cfg := handlers.cfg()
-	credential , token_err := models.IssueInstallToken( handlers.Store , security.UserFrom( c ).ID , cfg.LoginTokenTTL )
-	if token_err != nil {
-		err = serverError( c , token_err )
-		return
-	}
+	credential , err := models.IssueInstallToken( handlers.store( c ) , security.UserFrom( c ).ID , cfg.LoginTokenTTL )
+	if err != nil { return }
 	handlers.audit( c , logs.KindAuth , "install link created" , nil )
-	err = c.JSON( fiber.Map{
-		"install_path":       "/i/" + credential + "/",
-		"expires_in_seconds": int( cfg.LoginTokenTTL.Seconds() ),
-	} )
+	reply = &installLinkReply{ InstallPath: installPrefix + credential + "/" , ExpiresInSeconds: int( cfg.LoginTokenTTL.Seconds() ) }
 	return
 }
 
-// ListRecipientKeys is everyone's user key, for an admin writing a script that
+type recipientKeyRow struct {
+	ID          uint64 `json:"id"`
+	DisplayName string `json:"display_name"`
+	UserKey     string `json:"user_key"`
+}
+
+func ( recipientKeyRow ) APIName() ( name string ) { name = "RecipientKey"; return }
+
+type listRecipientKeysRequest struct {
+	Page
+	Q string `json:"q,omitempty" query:"q" jsonschema_description:"Keep people whose name contains this, in any case."`
+}
+
+type recipientKeysReply struct {
+	People []recipientKeyRow `json:"people"`
+	Paged
+}
+
+// listRecipientKeys is everyone's user key, for an admin writing a script that
 // should reach a particular person. A key alone cannot send anything.
-func ( handlers *Handlers ) ListRecipientKeys( c fiber.Ctx ) ( err error ) {
-	users , list_err := models.ListUsers( handlers.Store )
-	if list_err != nil {
-		err = serverError( c , list_err )
-		return
-	}
-	rows := []fiber.Map{}
+//
+// @route("GET /api/admin/recipient-keys", summary="Everyone's user key",
+//     tag="Notifications", role=ADMIN,
+//     description="What a send's user field takes to reach each person, a page at a time.",
+//     mcp="admin_recipient_keys", read_only=True,
+// )
+func ( handlers *Handlers ) listRecipientKeys( c fiber.Ctx , in *listRecipientKeysRequest ) ( reply *recipientKeysReply , err error ) {
+	users , err := models.ListUsers( handlers.store( c ) )
+	if err != nil { return }
+	rows := []recipientKeyRow{}
 	for _ , user := range users {
-		prefs , prefs_err := models.GetPushPrefs( handlers.Store , user.ID )
+		prefs , prefs_err := models.GetPushPrefs( handlers.store( c ) , user.ID )
 		if prefs_err != nil {
-			err = serverError( c , prefs_err )
+			err = prefs_err
 			return
 		}
-		rows = append( rows , fiber.Map{ "id": user.ID , "display_name": user.DisplayName , "user_key": prefs.UserKey } )
+		rows = append( rows , recipientKeyRow{ ID: user.ID , DisplayName: user.DisplayName , UserKey: prefs.UserKey } )
 	}
-	err = sendPage( c , "people" , rows )
+	reply = &recipientKeysReply{}
+	reply.People , reply.Paged = cutPage( matchRows( rows , in.Q , "display_name" ) , in.Page )
 	return
 }

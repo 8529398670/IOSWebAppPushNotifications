@@ -80,7 +80,7 @@ func NotificationFor( item *models.InboxItem , base_url string , badge int ) ( n
 	notification = Notification{
 		Title:    title,
 		Body:     item.Body,
-		Navigate: base_url + "/#inbox",
+		Navigate: base_url + "/inbox",
 		Silent:   item.Priority == models.PrioritySilent,
 		Badge:    badge,
 	}

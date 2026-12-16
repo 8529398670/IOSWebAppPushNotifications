@@ -6,11 +6,12 @@ const Apps = {
   iconSide: 256,
   rows: [],
 
-  async init() {
+  init() {
+    Dom.show( Dom.get( "apps-panel" ) , true );
     Dom.onSubmit( Dom.get( "create-app-form" ) , this.onCreate.bind( this ) );
     Dom.get( "app-token-copy" ).addEventListener( "click" , () => Dom.copy( Dom.get( "app-token-value" ) ) );
     Dom.get( "app-token-example-copy" ).addEventListener( "click" , () => Dom.copy( Dom.get( "app-token-example" ) ) );
-    await this.refresh();
+    Nav.onOpen( "apps" , () => this.refresh() );
   },
 
   refresh() {
@@ -32,7 +33,7 @@ const Apps = {
     Dom.text( Dom.get( "app-token-example" ) , "curl " + window.location.origin + "/api/v1/messages -d token=" + token + " -d user=" + mine.user_key + " -d message=Hello" );
     const box = Dom.get( "app-token-box" );
     Dom.show( box , true );
-    box.scrollIntoView( { block: "nearest" } );
+    Dom.reveal( box );
   },
 
   async onCreate( event ) {
@@ -56,16 +57,17 @@ const Apps = {
     return Dom.el( "img" , { class: "app-icon" , attrs: { alt: "" , src: "/api/apps/" + app.id + "/icon?v=" + app.media_version } } );
   },
 
-  button( key , tone , onClick ) {
+  button( key , tone , onClick , write = true ) {
     return Dom.el( "button" , {
       class: "btn btn-sm btn-outline-" + tone,
+      attrs: write ? { "data-write": "" } : {},
       text: I18n.get( key ),
       on: { click: onClick },
     } );
   },
 
   nameCell( app ) {
-    if ( !app.can_manage ) return Dom.el( "span" , { class: "fw-semibold" , text: app.name } );
+    if ( !app.can_manage || document.documentElement.hasAttribute( "data-view-only" ) ) return Dom.el( "span" , { class: "fw-semibold" , text: app.name } );
     return Dom.editable( app.name , {
       label: I18n.get( "apps.name_label" ),
       maxLength: 60,
@@ -106,15 +108,15 @@ const Apps = {
         App.showError( error.message );
       }
     } );
-    return Dom.el( "div" , { class: "form-check form-switch mb-0" , children: [
+    return Dom.el( "div" , { class: "form-check form-switch mb-0" , attrs: { "data-write": "" } , children: [
       box,
       Dom.el( "label" , { class: "form-check-label" , text: I18n.get( "apps.notify_label" ) , attrs: { for: id } } ),
     ] } );
   },
 
   row( app ) {
-    const actions = [ this.muteSwitch( app ) ];
-    if ( app.has_sound ) actions.push( this.button( "apps.sound_play" , "secondary" , () => Sounds.preview( app.id , app.media_version ) ) );
+    const actions = [];
+    if ( app.has_sound ) actions.push( this.button( "apps.sound_play" , "secondary" , () => Sounds.preview( app.id , app.media_version ) , false ) );
     if ( app.can_manage ) {
       actions.push(
         this.button( "apps.icon_button" , "secondary" , () => this.pickFile( "image/*" , ( file ) => this.uploadIcon( app , file ) ) ),
@@ -123,15 +125,16 @@ const Apps = {
         this.button( "apps.delete_button" , "danger" , () => this.remove( app ) ),
       );
     }
-    return Dom.el( "tr" , { children: [ Dom.el( "td" , { children: [
+    return Dom.el( "tr" , { attrs: { "data-key": app.id } , children: [ Dom.el( "td" , { children: [
       Dom.el( "div" , { class: "d-flex align-items-center gap-3" , children: [
         this.iconCell( app ),
         Dom.el( "div" , { class: "flex-grow-1 min-w-0" , children: [
           this.nameCell( app ),
           Dom.el( "div" , { class: "small text-body-secondary" , text: app.owner_name } ),
         ] } ),
+        this.muteSwitch( app ),
       ] } ),
-      Dom.el( "div" , { class: "d-flex flex-wrap align-items-center gap-2 mt-2" , children: actions } ),
+      actions.length > 0 ? Dom.el( "div" , { class: "mt-2" , children: [ Dom.rowActions( app.name , actions ) ] } ) : Dom.el( "span" ),
     ] } ) ] } );
   },
 

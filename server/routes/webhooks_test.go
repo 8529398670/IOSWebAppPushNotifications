@@ -11,14 +11,6 @@ import (
 	webhooks "ipb/server/webhooks"
 )
 
-// send is a POST with the session's csrf token.
-func send( t *testing.T , client *browser , path string , body fiber.Map ) ( status int , reply map[ string ]any ) {
-	t.Helper()
-	body[ "csrf_token" ] = client.csrf( t )
-	status , reply = client.post( t , path , body )
-	return
-}
-
 func createdWebhook( t *testing.T , owner *browser ) ( id string , secret string ) {
 	t.Helper()
 	status , reply := send( t , owner , "/api/owner/webhooks" , fiber.Map{
@@ -136,7 +128,7 @@ func TestRotatingAWebhookSecret( t *testing.T ) {
 
 	// The sender opens the new one, so a delivery is signed with what was shown.
 	hook , _ := models.GetWebhook( fixture.store , id )
-	opened , err := models.OpenWebhookSecret( hook , fixture.handlers.cfg().SecretKey )
+	opened , err := models.OpenWebhookSecret( fixture.store , hook )
 	if err != nil || opened != after { t.Fatalf( "%q %v" , opened , err ) }
 
 	models.DeleteWebhook( fixture.store , id , fixture.owner.ID )
@@ -156,7 +148,7 @@ func TestEditingAWebhookIsTheOwnersAlone( t *testing.T ) {
 
 func TestATestEventQueuesADeliveryAndListsIt( t *testing.T ) {
 	fixture := newAuthFixture( t )
-	fixture.handlers.Webhooks = webhooks.New( fixture.store , fixture.handlers.Settings )
+	fixture.handlers.Webhooks = webhooks.New( fixture.handlers.Instances , fixture.handlers.Settings )
 	owner := fixture.signIn( t , fixture.owner.ID )
 	id , _ := createdWebhook( t , owner )
 	if status , reply := send( t , owner , "/api/owner/webhooks/"+id+"/test" , fiber.Map{} ); status != fiber.StatusAccepted {
@@ -174,10 +166,10 @@ func TestATestEventQueuesADeliveryAndListsIt( t *testing.T ) {
 // The two doors reach the same rule, so an event from either should go out.
 func TestDisablingAUserEmitsFromTheSharedHelper( t *testing.T ) {
 	fixture := newAuthFixture( t )
-	fixture.handlers.Webhooks = webhooks.New( fixture.store , fixture.handlers.Settings )
-	_ , hook , err := models.CreateWebhook( fixture.store , fixture.cfg.SecretKey , "x" , "https://a.example" , []string{ models.EventUserDisabled } , fixture.owner.ID )
+	fixture.handlers.Webhooks = webhooks.New( fixture.handlers.Instances , fixture.handlers.Settings )
+	_ , hook , err := models.CreateWebhook( fixture.store , "x" , "https://a.example" , []string{ models.EventUserDisabled } , fixture.owner.ID )
 	if err != nil { t.Fatal( err ) }
-	if refused := fixture.handlers.setUserDisabled( fixture.owner.ID , fixture.alice.ID , true ); refused != nil { t.Fatalf( "%+v" , refused ) }
+	if status , reply := send( t , fixture.signIn( t , fixture.owner.ID ) , "/api/bulk/admin/users/disabled" , fiber.Map{ "items": []any{ fiber.Map{ "user_id": fixture.alice.ID } } , "shared": fiber.Map{ "disabled": true } } ); status != fiber.StatusOK { t.Fatalf( "%d %v" , status , reply ) }
 	rows , _ := models.ListWebhookDeliveries( fixture.store , hook.ID )
 	if len( rows ) != 1 || strings.Contains( rows[ 0 ].Body , `"disabled":true` ) == false { t.Fatalf( "%+v" , rows ) }
 }
@@ -197,7 +189,7 @@ func failedDelivery( t *testing.T , fixture *authFixture , hook string ) ( id st
 
 func TestResendingQueuesTheSameEventAsANewDelivery( t *testing.T ) {
 	fixture := newAuthFixture( t )
-	fixture.handlers.Webhooks = webhooks.New( fixture.store , fixture.handlers.Settings )
+	fixture.handlers.Webhooks = webhooks.New( fixture.handlers.Instances , fixture.handlers.Settings )
 	owner := fixture.signIn( t , fixture.owner.ID )
 	hook , _ := createdWebhook( t , owner )
 	failed := failedDelivery( t , fixture , hook )
@@ -227,7 +219,7 @@ func TestResendingQueuesTheSameEventAsANewDelivery( t *testing.T ) {
 
 func TestADeliveryCannotBeResentThroughAnotherEndpoint( t *testing.T ) {
 	fixture := newAuthFixture( t )
-	fixture.handlers.Webhooks = webhooks.New( fixture.store , fixture.handlers.Settings )
+	fixture.handlers.Webhooks = webhooks.New( fixture.handlers.Instances , fixture.handlers.Settings )
 	owner := fixture.signIn( t , fixture.owner.ID )
 	first , _ := createdWebhook( t , owner )
 	second , _ := createdWebhook( t , owner )

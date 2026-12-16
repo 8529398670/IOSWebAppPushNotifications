@@ -11,20 +11,21 @@ const Notifications = {
 
   async init( me ) {
     this.me = me;
+    Dom.show( Dom.get( "notifications-panel" ) , true );
     if ( this.supported() ) this.worker = navigator.serviceWorker.register( "/sw.js" );
 
-    Dom.get( "notify-enable" ).addEventListener( "click" , () => this.enable() );
-    Dom.get( "notify-prompt-enable" ).addEventListener( "click" , () => this.enable() );
-    const test = Dom.get( "notify-test" );
-    test.addEventListener( "click" , () => Dom.busy( test , () => this.test() ) );
+    Dom.onPress( Dom.get( "notify-enable" ) , () => this.enable() );
+    Dom.onPress( Dom.get( "notify-prompt-enable" ) , () => this.enable() );
+    Dom.onPress( Dom.get( "notify-test" ) , () => this.test() );
     Dom.get( "user-key-copy" ).addEventListener( "click" , () => Dom.copy( Dom.get( "user-key" ) ) );
-    Dom.get( "user-key-rotate" ).addEventListener( "click" , () => this.rotateKey() );
+    Dom.onPress( Dom.get( "user-key-rotate" ) , () => this.rotateKey() );
 
-    if ( me.role === "admin" ) {
+    if ( App.isAdmin( me ) ) {
       Dom.show( Dom.get( "people-keys" ) , true );
-      await this.refreshPeople();
+      Nav.onOpen( "notifications" , () => this.refreshPeople() );
     }
-    await this.refresh();
+    Nav.onOpen( "notifications" , () => this.refresh() );
+    await this.refreshStatus();
   },
 
   // The permission prompt only appears from a tap, and awaiting anything before
@@ -93,17 +94,27 @@ const Notifications = {
     return subscribed ? "notifications.status_on" : "notifications.status_off";
   },
 
-  async refresh() {
+  // What this device is set to, which the Inbox's prompt needs too. It asks
+  // the browser, not the server.
+  async refreshStatus() {
     const subscribed = ( await this.subscription() ) !== null;
-    const canAsk = this.supported() && Notification.permission !== "denied" && !subscribed;
+    // A viewer's session may not subscribe, so it is not asked to.
+    const canAsk = this.me.role !== "viewer" && this.supported() && Notification.permission !== "denied" && !subscribed;
     Dom.text( Dom.get( "notify-status" ) , I18n.get( this.statusKey( subscribed ) ) );
     Dom.show( Dom.get( "notify-enable" ) , canAsk );
     Dom.show( Dom.get( "notify-test" ) , subscribed );
     Dom.show( Dom.get( "notify-prompt" ) , canAsk );
+  },
 
-    const mine = await Api.request( "/api/push/me" );
-    Dom.text( Dom.get( "user-key" ) , mine.user_key );
-    this.renderDevices( mine.devices );
+  async refresh() {
+    await this.refreshStatus();
+    try {
+      const mine = await Api.request( "/api/push/me" );
+      Dom.text( Dom.get( "user-key" ) , mine.user_key );
+      this.renderDevices( mine.devices );
+    } catch ( error ) {
+      App.showError( error.message );
+    }
   },
 
   deviceName( userAgent ) {
@@ -114,19 +125,19 @@ const Notifications = {
 
   renderDevices( devices ) {
     const body = Dom.get( "devices-table" ).querySelector( "tbody" );
-    Dom.clear( body );
-    if ( devices.length === 0 ) Pager.empty( Dom.get( "devices-table" ) );
-    devices.forEach( ( device ) => {
-      body.appendChild( Dom.el( "tr" , { children: [
+    Dom.swap( body , ...devices.map( ( device ) =>
+      Dom.el( "tr" , { attrs: { "data-key": device.id } , children: [
         Dom.el( "td" , { text: this.deviceName( device.user_agent ) } ),
         Dom.el( "td" , { children: [ Dom.when( device.created_at ) ] } ),
-        Dom.el( "td" , { class: "text-end" , children: [ Dom.el( "button" , {
+        Dom.el( "td" , { children: [ Dom.rowActions( this.deviceName( device.user_agent ) , [ Dom.el( "button" , {
           class: "btn btn-sm btn-outline-danger",
+          attrs: { "data-write": "" },
           text: I18n.get( "notifications.device_remove" ),
           on: { click: () => this.removeDevice( device ) },
-        } ) ] } ),
-      ] } ) );
-    } );
+        } ) ] ) ] } ),
+      ] } ) ) );
+    if ( devices.length === 0 ) Pager.empty( Dom.get( "devices-table" ) );
+    Pager.label( "devices-table" );
   },
 
   // Not undoable: the browser would have to subscribe again.
@@ -145,7 +156,7 @@ const Notifications = {
     try {
       const rotated = await Api.post( "/api/push/rotate-key" );
       Dom.text( Dom.get( "user-key" ) , rotated.user_key );
-      if ( this.me.role === "admin" ) await this.refreshPeople();
+      if ( App.isAdmin( this.me ) ) await this.refreshPeople();
     } catch ( error ) {
       App.showError( error.message );
     }
@@ -158,14 +169,13 @@ const Notifications = {
         const key = Dom.el( "code" , { text: person.user_key } );
         Dom.get( "people-table" ).querySelector( "tbody" ).appendChild( Dom.el( "tr" , { children: [
           Dom.el( "td" , { class: "text-break" , children: [
-            Dom.el( "div" , { class: "fw-semibold" , text: person.display_name } ),
-            key,
+            Dom.el( "div" , { class: "fw-semibold mb-1" , text: person.display_name } ),
+            Dom.el( "div" , { class: "link-box" , children: [ key , Dom.el( "button" , {
+              class: "btn btn-sm btn-outline-secondary",
+              text: I18n.get( "account.copy_button" ),
+              on: { click: () => Dom.copy( key ) },
+            } ) ] } ),
           ] } ),
-          Dom.el( "td" , { class: "text-end" , children: [ Dom.el( "button" , {
-            class: "btn btn-sm btn-outline-secondary",
-            text: I18n.get( "account.copy_button" ),
-            on: { click: () => Dom.copy( key ) },
-          } ) ] } ),
         ] } ) );
       } );
   },

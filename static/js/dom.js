@@ -28,6 +28,9 @@ const Dom = {
   },
 
   // el( "button", { class: "small", text: name, on: { click: fn } } )
+  //
+  // A button's click goes through press, so one whose handler is async shows
+  // that it is working with nothing more said.
   el( tag , options ) {
     const settings = options || {};
     const node = document.createElement( tag );
@@ -39,8 +42,9 @@ const Dom = {
       } );
     }
     if ( settings.on ) {
-      Object.entries( settings.on ).forEach( function ( entry ) {
-        node.addEventListener( entry[ 0 ] , entry[ 1 ] );
+      Object.entries( settings.on ).forEach( ( entry ) => {
+        const pressed = tag === "button" && entry[ 0 ] === "click";
+        node.addEventListener( entry[ 0 ] , pressed ? this.press( node , entry[ 1 ] ) : entry[ 1 ] );
       } );
     }
     ( settings.children || [] ).forEach( function ( child ) {
@@ -49,15 +53,181 @@ const Dom = {
     return node;
   },
 
-  // Runs work with button showing that it is busy: disabled, so a second click
-  // cannot send the same thing twice, and with a spinner, so a slow answer does
-  // not look like a press that did nothing. A press while it is busy is
-  // ignored. Answers what work answers.
+  // A click listener for button. A handler that answers a promise keeps the
+  // button busy until it settles; one that does not is simply run. Dom.el uses
+  // this for every button it makes, and a button in the page's HTML gets it
+  // with Dom.onPress. A question the handler asks counts as part of the wait, so
+  // the press cannot be repeated behind it; style.css hides the spinner meanwhile.
+  //
+  // Every press also goes through Dom.steady, so whatever the handler redraws,
+  // the button (or what took its place) stays where it was on screen. A button
+  // that is meant to take the reader somewhere else has data-scroll="free".
+  press( button , handler ) {
+    return ( event ) => {
+      if ( button.getAttribute( "aria-busy" ) === "true" ) return;
+      const result = button.getAttribute( "data-scroll" ) === "free"
+        ? handler( event )
+        : this.steady( button , () => handler( event ) );
+      if ( result && typeof result.then === "function" ) {
+        // A button in a row's menu is out of sight by now, so the menu's own
+        // button shows the work as well.
+        this.busy( button , () => this.busy( this.menuButton( button ) , () => result ) );
+      }
+    };
+  },
+
+  // The button that opens the menu this one is in, if it is in one.
+  menuButton( button ) {
+    const menu = button.closest( ".dropdown-menu" );
+    return menu ? menu.parentElement.querySelector( ".row-menu-toggle" ) : null;
+  },
+
+  onPress( button , handler ) {
+    button.addEventListener( "click" , this.press( button , handler ) );
+  },
+
+  // Nothing moves under the reader. Runs work (sync, or answering a promise)
+  // and then scrolls the window so anchor sits where it sat before: the page
+  // may have grown, shrunk or been redrawn above it, and none of that should
+  // look like a jump. If anchor was redrawn, the nearest thing still there is
+  // used: anchor itself, else the closest of its old ancestors that is still
+  // showing or was redrawn under the same id or data-key. So a row that gets
+  // redrawn should carry a data-key, and its buttons keep their place too.
+  //
+  // It stands back when the reader scrolled meanwhile, or the screen changed:
+  // both are somewhere they chose to go. A dev build says in the console when
+  // it had to correct, which means the work moved the page and is worth fixing
+  // at its source (Dom.swap, updating in place) rather than leaning on this.
+  steady( anchor , work ) {
+    const spot = this.spotOf( anchor );
+    const done = () => {
+      this.settle( spot );
+      window.requestAnimationFrame( () => this.settle( spot ) );
+    };
+    let result;
+    try {
+      result = work();
+    } catch ( error ) {
+      done();
+      throw error;
+    }
+    if ( result && typeof result.then === "function" ) return Promise.resolve( result ).finally( done );
+    done();
+    return result;
+  },
+
+  // Where anchor and each of its ancestors sit on screen now, for settle.
+  spotOf( anchor ) {
+    if ( !anchor || !anchor.isConnected ) return null;
+    const chain = [];
+    for ( let node = anchor ; node && node !== document.body ; node = node.parentElement ) {
+      if ( node.getClientRects().length === 0 ) continue;
+      const key = node.id ? "#" + CSS.escape( node.id )
+        : node.getAttribute( "data-key" ) ? "[data-key=\"" + CSS.escape( node.getAttribute( "data-key" ) ) + "\"]" : "";
+      chain.push( { node , key , top: node.getBoundingClientRect().top } );
+    }
+    if ( chain.length === 0 ) return null;
+    const view = anchor.closest( ".view" );
+    return {
+      chain,
+      path: window.location.pathname,
+      view: view && view.classList.contains( "view-active" ) ? view : null,
+      scrolled: Dom.scrollIntent,
+    };
+  },
+
+  settle( spot ) {
+    this.shrinkRunway();
+    if ( !spot || spot.scrolled !== Dom.scrollIntent || spot.path !== window.location.pathname ) return;
+    if ( spot.view && !spot.view.classList.contains( "view-active" ) ) return;
+    const showing = ( node ) => Boolean( node ) && node.isConnected && node.getClientRects().length > 0;
+    let target = null;
+    let before = 0;
+    for ( const link of spot.chain ) {
+      const node = showing( link.node ) ? link.node : link.key ? document.querySelector( link.key ) : null;
+      if ( showing( node ) ) {
+        [ target , before ] = [ node , link.top ];
+        break;
+      }
+    }
+    if ( !target ) return;
+    const moved = target.getBoundingClientRect().top - before;
+    if ( Math.abs( moved ) < 1 ) return;
+    const room = document.documentElement.scrollHeight - window.innerHeight;
+    if ( window.scrollY + moved > room ) this.runway( window.scrollY + moved - room );
+    window.scrollBy( { top: moved , behavior: "instant" } );
+    if ( Math.abs( moved ) > 2 && typeof Fresh !== "undefined" && Fresh.version === "dev" ) {
+      const name = target.id ? "#" + target.id : target.tagName.toLowerCase() + ( target.className ? "." + String( target.className ).trim().split( /\s+/ ).join( "." ) : "" );
+      console.warn( "[steady] " + name + " moved " + Math.round( moved ) + "px; kept in place" );
+    }
+  },
+
+  // Brings element into view because the reader asked for it (a box they
+  // opened, the error banner), and tells Dom.steady this move is meant.
+  // The one way to scroll after an action: never scrollIntoView directly.
+  reveal( element , block = "nearest" ) {
+    if ( !element ) return;
+    this.movedOnPurpose();
+    element.scrollIntoView( { block: block } );
+  },
+
+  movedOnPurpose() {
+    Dom.scrollIntent += 1;
+  },
+
+  // A list filtered down to a few rows can leave the page too short to stay
+  // where the reader was, and the browser would pull it up. So, as a word
+  // processor does, the page gets blank room at its foot, given back as the
+  // reader scrolls up or the content grows into it.
+  runway( needed ) {
+    let pad = this.get( "steady-runway" );
+    if ( !pad ) {
+      pad = this.el( "div" , { attrs: { id: "steady-runway" , "aria-hidden": "true" } } );
+      document.body.appendChild( pad );
+      window.addEventListener( "scroll" , () => this.shrinkRunway() , { passive: true } );
+    }
+    pad.style.height = Math.ceil( pad.offsetHeight + needed ) + "px";
+  },
+
+  shrinkRunway() {
+    const pad = this.get( "steady-runway" );
+    if ( !pad || pad.offsetHeight === 0 ) return;
+    const content = document.documentElement.scrollHeight - pad.offsetHeight;
+    const need = Math.max( 0 , Math.ceil( window.scrollY + window.innerHeight - content ) );
+    if ( need < pad.offsetHeight ) pad.style.height = need + "px";
+  },
+
+  // Puts nodes in holder in one step, in place of what it held, so the page
+  // is never painted with the holder empty (which would pull the scroll
+  // position up with it). Build the new content first, awaiting whatever it
+  // needs, and then swap: never clear a holder and fill it after an await.
+  swap( holder , ...nodes ) {
+    if ( holder ) holder.replaceChildren( ...nodes.filter( Boolean ) );
+  },
+
+  // Holds element at its current height until release() is called, for a
+  // holder that has to sit empty while it waits. Prefer building elsewhere
+  // and swapping.
+  hold( element ) {
+    if ( !element ) return () => {};
+    const before = element.style.minHeight;
+    element.style.minHeight = element.offsetHeight + "px";
+    return () => { element.style.minHeight = before; };
+  },
+
+  // Runs work with button showing that it is busy: it cannot be pressed, so a
+  // second click cannot send the same thing twice, and it has a spinner, so a
+  // slow answer does not look like a press that did nothing. A press while it
+  // is busy is ignored. Answers what work answers.
+  //
+  // Not the disabled attribute: that drops the keyboard focus, and Dom.confirm
+  // hands the focus back to this button while it is still busy.
   async busy( button , work ) {
     if ( !button ) return work();
     if ( button.getAttribute( "aria-busy" ) === "true" ) return undefined;
     const spinner = this.el( "span" , { class: "spinner-border spinner-border-sm me-2" , attrs: { "aria-hidden": "true" } } );
-    button.disabled = true;
+    button.classList.add( "disabled" );
+    button.setAttribute( "aria-disabled" , "true" );
     button.setAttribute( "aria-busy" , "true" );
     button.prepend( spinner );
     try {
@@ -65,7 +235,8 @@ const Dom = {
     } finally {
       spinner.remove();
       button.removeAttribute( "aria-busy" );
-      button.disabled = false;
+      button.removeAttribute( "aria-disabled" );
+      button.classList.remove( "disabled" );
     }
   },
 
@@ -111,6 +282,15 @@ const Dom = {
     link.click();
     link.remove();
     URL.revokeObjectURL( url );
+  },
+
+  // A byte count as people read it: 1.5 MB.
+  size( bytes ) {
+    const units = [ [ 1 << 30 , "ui.size_gb" ] , [ 1 << 20 , "ui.size_mb" ] , [ 1 << 10 , "ui.size_kb" ] ];
+    for ( const [ scale , key ] of units ) {
+      if ( bytes >= scale ) return I18n.get( key ).replace( "{count}" , ( bytes / scale ).toFixed( 1 ) );
+    }
+    return I18n.get( "ui.size_b" ).replace( "{count}" , String( bytes ) );
   },
 
   // "3 hours ago", in the browser's own language. Past a month the date says
@@ -161,7 +341,7 @@ const Dom = {
       element.addEventListener( "hidden.bs.modal" , () => {
         ok.removeEventListener( "click" , onOk );
         element._open = false;
-        if ( returnTo && returnTo.focus ) returnTo.focus();
+        if ( returnTo && returnTo.focus ) returnTo.focus( { preventScroll: true } );
         resolve( answer );
       } , { once: true } );
       modal.show();
@@ -217,7 +397,7 @@ const Dom = {
       const close = ( refocus ) => {
         open = false;
         input.replaceWith( button );
-        if ( refocus ) button.focus();
+        if ( refocus ) button.focus( { preventScroll: true } );
       };
       const refuse = () => {
         input.classList.add( "is-invalid" );
@@ -254,12 +434,15 @@ const Dom = {
         input.classList.remove( "is-invalid" );
         input.removeAttribute( "aria-invalid" );
       } );
+      // Enter and Escape, or the keys someone chose instead (shortcuts.js).
+      const pressed = ( event , id , key ) =>
+        typeof Shortcuts === "undefined" ? event.key === key : Shortcuts.matches( id , event );
       input.addEventListener( "keydown" , ( event ) => {
         // Enter also ends an IME composition, which is not a save.
-        if ( event.key === "Enter" && !event.isComposing ) {
+        if ( pressed( event , "edit_save" , "Enter" ) && !event.isComposing ) {
           event.preventDefault();
           save( true );
-        } else if ( event.key === "Escape" && !input.readOnly ) {
+        } else if ( pressed( event , "edit_cancel" , "Escape" ) && !input.readOnly ) {
           event.preventDefault();
           event.stopPropagation();
           close( true );
@@ -350,7 +533,7 @@ const Dom = {
         element.removeEventListener( "hide.bs.modal" , holdWhileSaving );
         form.onsubmit = null;
         element._open = false;
-        if ( returnTo && returnTo.focus ) returnTo.focus();
+        if ( returnTo && returnTo.focus ) returnTo.focus( { preventScroll: true } );
         resolve( answer );
       } , { once: true } );
       modal.show();
@@ -413,6 +596,16 @@ const Dom = {
     };
   },
 
+  // Calls run once typing in a search box has paused, so a word is one request
+  // and not one a letter.
+  typed( input , run , delayMs = 300 ) {
+    let timer = null;
+    input.addEventListener( "input" , () => {
+      window.clearTimeout( timer );
+      timer = window.setTimeout( run , delayMs );
+    } );
+  },
+
   // What to tell someone about a refused save: an error code the server
   // answered with is worded by language.yaml's errors section.
   worded( error ) {
@@ -441,6 +634,39 @@ const Dom = {
     group.append( input , button );
     // Sent, it goes back to dots: whoever walks past later should not read it.
     if ( input.form ) input.form.addEventListener( "submit" , () => set( false ) );
+  },
+
+  // A problem with one field, shown under it and tied to it for screen readers.
+  // Typing in the field clears it. Under a wrapper (a show-password group, a
+  // switch) it goes after the wrapper, where Bootstrap's sibling rule cannot
+  // reach, so it is always displayed and is removed rather than hidden.
+  fieldError( input , message ) {
+    const id = input.id + "-problem";
+    let problem = this.get( id );
+    if ( !problem ) {
+      problem = this.el( "div" , { class: "invalid-feedback d-block" , attrs: { id: id } } );
+      ( input.closest( ".input-group, .form-check" ) || input ).after( problem );
+    }
+    this.text( problem , message );
+    input.classList.add( "is-invalid" );
+    input.setAttribute( "aria-invalid" , "true" );
+    const described = ( input.getAttribute( "aria-describedby" ) || "" ).split( " " ).filter( Boolean );
+    if ( !described.includes( id ) ) input.setAttribute( "aria-describedby" , described.concat( id ).join( " " ) );
+    if ( !input._clearsProblem ) {
+      input._clearsProblem = true;
+      input.addEventListener( "input" , () => this.clearFieldError( input ) );
+    }
+  },
+
+  clearFieldError( input ) {
+    const id = input.id + "-problem";
+    const problem = this.get( id );
+    if ( problem ) problem.remove();
+    input.classList.remove( "is-invalid" );
+    input.removeAttribute( "aria-invalid" );
+    const described = ( input.getAttribute( "aria-describedby" ) || "" ).split( " " ).filter( ( name ) => name && name !== id );
+    if ( described.length > 0 ) input.setAttribute( "aria-describedby" , described.join( " " ) );
+    else input.removeAttribute( "aria-describedby" );
   },
 
   // Briefly reveal a confirmation ("Saved.", "Copied.") without leaving it on
@@ -505,9 +731,79 @@ const Dom = {
     schedule();
   },
 
-  // A status pill for a table cell. tone is a Bootstrap colour name:
+  // A row's buttons, as a group named after the row, so a screen reader can say
+  // whose Delete this is. Leaves out any that are null. The first `keep` stay in
+  // the row, so put what people reach for most first, and the rest go in a menu.
+  // A menu of one saves nothing, so one extra button just stays in the row.
+  rowActions( name , buttons , keep = 2 ) {
+    const all = buttons.filter( Boolean );
+    const folded = all.length > keep + 1;
+    const children = folded ? all.slice( 0 , keep ).concat( this.rowMenu( name , all.slice( keep ) ) ) : all;
+    return this.el( "div" , {
+      class: "row-actions",
+      attrs: { role: "group" , "aria-label": name },
+      children: children,
+    } );
+  },
+
+  // The fixed strategy is what lets the menu out of .table-responsive, which
+  // would otherwise clip it.
+  rowMenu( name , items ) {
+    const label = I18n.get( "ui.more_actions" ).replace( "{name}" , () => name );
+    const toggle = this.el( "button" , {
+      class: "btn btn-sm btn-outline-secondary row-menu-toggle",
+      // Left out of the activity log: its label holds the row's name.
+      attrs: { type: "button" , "data-bs-toggle": "dropdown" , "aria-expanded": "false" , "aria-label": label , title: label , "data-no-track": "" },
+      children: [ this.el( "i" , { class: "bi bi-three-dots" , attrs: { "aria-hidden": "true" } } ) ],
+    } );
+    const list = this.el( "ul" , {
+      class: "dropdown-menu dropdown-menu-end",
+      children: items.map( ( item ) => {
+        item.className = "dropdown-item" + ( item.classList.contains( "btn-outline-danger" ) ? " text-danger" : "" );
+        return this.el( "li" , { children: [ item ] } );
+      } ),
+    } );
+    const holder = this.el( "div" , { class: "dropdown" , children: [ toggle , list ] } );
+    const menu = new bootstrap.Dropdown( toggle , { popperConfig: { strategy: "fixed" } } );
+    // Before the item's own click. Dom.confirm hands the focus back to whatever
+    // has it, and the item is about to be hidden. And the press makes the toggle
+    // busy, which Bootstrap takes as disabled and would leave the menu open.
+    list.addEventListener( "click" , () => {
+      menu.hide();
+      toggle.focus( { preventScroll: true } );
+    } , true );
+    return holder;
+  },
+
+  // A status pill for a table cell. tone is a Bootstrap color name:
   // "success", "secondary", "warning", "danger".
   badge( text , tone ) {
     return this.el( "span" , { class: "badge text-bg-" + ( tone || "secondary" ) , text: text } );
   },
 };
+
+// Counts the times the page was moved on purpose (the reader scrolling by
+// hand, or Dom.reveal), so Dom.steady never fights it: a correction is
+// skipped if this moved while the work ran.
+Dom.scrollIntent = 0;
+[ "wheel" , "touchmove" ].forEach( function ( type ) {
+  window.addEventListener( type , function () { Dom.scrollIntent += 1; } , { passive: true } );
+} );
+window.addEventListener( "keydown" , function ( event ) {
+  if ( [ "PageUp" , "PageDown" , "Home" , "End" , "ArrowUp" , "ArrowDown" , " " ].includes( event.key )
+    && !event.target.closest( "input, textarea, select, button, a, summary, [role=button], [tabindex], [contenteditable]" ) ) Dom.scrollIntent += 1;
+} );
+
+// The close button on a box that stays until it is dismissed. A shown-once
+// value goes with the box rather than sitting hidden in the page. The value of
+// data-box-close is the field to hand the focus to, which would otherwise be
+// lost with the button.
+document.addEventListener( "click" , function ( event ) {
+  const button = event.target.closest( "[data-box-close]" );
+  if ( !button ) return;
+  const box = button.closest( ".alert" );
+  Dom.all( "code" , box ).forEach( function ( value ) { Dom.text( value , "" ); } );
+  Dom.show( box , false );
+  const next = Dom.get( button.getAttribute( "data-box-close" ) );
+  if ( next ) next.focus();
+} );

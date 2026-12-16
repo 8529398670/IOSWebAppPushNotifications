@@ -1,184 +1,117 @@
 package routes
 
 import (
+	strconv "strconv"
+	strings "strings"
+
 	fiber "github.com/gofiber/fiber/v3"
 
+	config "ipb/server/config"
 	mcp "ipb/server/mcp"
 	models "ipb/server/models"
 )
 
 // The tools /mcp offers (see server/mcp for the protocol and the rules a tool
-// follows). Each one is a thin wrapper over the helper its HTTP route uses --
-// meRow, teamRows, setUserDisabled, ... -- so the two doors answer the same
-// way and refuse for the same reasons.
+// follows). A tool is declared with its route, by mcp="tool_name" in the
+// handler's @route(...), and the route table (routes_generated.go) registers it with
+// mcp.ForRoute: the same handler, the same checks on its arguments, so the
+// two doors answer the same way and refuse for the same reasons. A tool that
+// adds to its route's answer (where to send a file's bytes) names a call=
+// that does; those live here and in mcp_tools_accounts.go.
 //
-// What is deliberately missing: creating accounts, login links, invite links,
-// PINs or keys, and deleting anything. Those routes need a browser session,
-// and /mcp only takes API keys. See RequireSession for why.
+// The rule: every route an API key may call has a tool, or an mcp_http
+// reason in its declaration for staying HTTP only. mcp_parity_test.go fails
+// until that holds. What a key may not call -- managing API keys, setting
+// your own password, PIN or two-factor, other people's files, and the
+// owner's screens -- needs a browser session (access=SessionOnly), so it has
+// no tool either.
 //
-// An app's own tools go in a new file in this package (mcp_tools_<feature>.go)
-// with a registerXTools function called from registerMCPTools below.
-
-var userIDSchema = fiber.Map{ "type": "integer" , "minimum": 1 , "description": "The account's id, from list_team or admin_list_users." }
+// After adding or changing a tool, run scripts/api_docs.sh to rewrite the
+// route table, config/mcp.json and config/api.md; the tests fail until they
+// are current.
+//
+// An app's tools that stand for no route go in a new file in this package
+// (mcp_tools_<feature>.go), registered from registerMCPTools below.
 
 func ( handlers *Handlers ) registerMCPTools( server *mcp.Server ) {
-	server.Register( &mcp.Tool{
-		Name:        "whoami",
-		Title:       "Who am I",
-		Description: "The account this API key belongs to, the role it acts with (role -- never higher than the key's own scope), and the account's own role.",
-		ReadOnly:    true,
-		Call: func( call *mcp.Call ) ( result any , err error ) {
-			if err = call.Bind( &struct{}{} ); err != nil { return }
-			result , err = handlers.meRow( call.Actor )
-			return
-		},
-	} )
-
-	server.Register( &mcp.Tool{
-		Name:        "list_team",
-		Title:       "List team",
-		Description: "People with an active account, a page at a time: id and display name. Use the id wherever another tool asks for a user. next is the offset of the following page, or null on the last one.",
-		ReadOnly:    true,
-		InputSchema: pageSchema,
-		Call: func( call *mcp.Call ) ( result any , err error ) {
-			result , err = toolPage( call , "members" , handlers.teamRows )
-			return
-		},
-	} )
-
-	server.Register( &mcp.Tool{
-		Name:        "admin_list_users",
-		Title:       "List users (admin)",
-		Description: "Accounts, a page at a time, including disabled ones, with each one's role and which is the owner. next is the offset of the following page, or null on the last one.",
-		ReadOnly:    true,
-		AdminOnly:   true,
-		InputSchema: pageSchema,
-		Call: func( call *mcp.Call ) ( result any , err error ) {
-			result , err = toolPage( call , "users" , handlers.userRows )
-			return
-		},
-	} )
-
-	server.Register( &mcp.Tool{
-		Name:        "admin_set_user_disabled",
-		Title:       "Disable or enable a user (admin)",
-		Description: "Switch an account off (disabled: true) or back on (false). Disabling signs it out everywhere and voids its unused login links; its API keys stop working while it is off. Reversible. The owner and your own account cannot be disabled.",
-		AdminOnly:   true,
-		InputSchema: fiber.Map{
-			"type": "object",
-			"properties": fiber.Map{
-				"user_id":  userIDSchema,
-				"disabled": fiber.Map{ "type": "boolean" },
-			},
-			"required":             []string{ "user_id" , "disabled" },
-			"additionalProperties": false,
-		},
-		Call: func( call *mcp.Call ) ( result any , err error ) {
-			var args struct {
-				UserID   uint64 `json:"user_id"`
-				Disabled *bool  `json:"disabled"`
-			}
-			if err = call.Bind( &args ); err != nil { return }
-			if args.UserID == 0 || args.Disabled == nil {
-				err = mcp.Refuse( "user_id and disabled are required" )
-				return
-			}
-			if refused := handlers.setUserDisabled( call.Actor.User.ID , args.UserID , *args.Disabled ); refused != nil {
-				err = refusalError( refused )
-				return
-			}
-			result = fiber.Map{ "ok": true }
-			return
-		},
-	} )
-
-	server.Register( &mcp.Tool{
-		Name:        "admin_revoke_access",
-		Title:       "Revoke a user's access (admin)",
-		Description: "For an account that may be compromised: ends every session and voids every unused login link and API key it holds, at once. The account stays enabled; someone with a browser session must issue a new login link to let its owner back in. The owner and your own account cannot be revoked.",
-		Destructive: true,
-		AdminOnly:   true,
-		InputSchema: fiber.Map{
-			"type":                 "object",
-			"properties":           fiber.Map{ "user_id": userIDSchema },
-			"required":             []string{ "user_id" },
-			"additionalProperties": false,
-		},
-		Call: func( call *mcp.Call ) ( result any , err error ) {
-			var args struct {
-				UserID uint64 `json:"user_id"`
-			}
-			if err = call.Bind( &args ); err != nil { return }
-			if args.UserID == 0 {
-				err = mcp.Refuse( "user_id is required" )
-				return
-			}
-			revoked , refused := handlers.revokeAccess( call.Actor.User.ID , args.UserID )
-			if refused != nil {
-				err = refusalError( refused )
-				return
-			}
-			result = fiber.Map{ "ok": true , "revoked": revoked }
-			return
-		},
-	} )
-
-	server.Register( &mcp.Tool{
-		Name:        "admin_list_invite_links",
-		Title:       "List invite links (admin)",
-		Description: "Group invite links, a page at a time: label, places used and left, expiry, and whether each still works. The links themselves are never shown again after creation. next is the offset of the following page, or null on the last one.",
-		ReadOnly:    true,
-		AdminOnly:   true,
-		Enabled:     handlers.inviteLinksOn,
-		InputSchema: pageSchema,
-		Call: func( call *mcp.Call ) ( result any , err error ) {
-			result , err = toolPage( call , "invite_links" , handlers.inviteLinkRows )
-			return
-		},
-	} )
-
-	server.Register( &mcp.Tool{
-		Name:        "admin_revoke_invite_link",
-		Title:       "Switch off an invite link (admin)",
-		Description: "Stop an invite link from letting anyone else join or sign in through it. Accounts it already made keep working. Cannot be switched back on.",
-		Destructive: true,
-		AdminOnly:   true,
-		Enabled:     handlers.inviteLinksOn,
-		InputSchema: fiber.Map{
-			"type": "object",
-			"properties": fiber.Map{
-				"link_id": fiber.Map{ "type": "string" , "description": "The id from admin_list_invite_links." },
-			},
-			"required":             []string{ "link_id" },
-			"additionalProperties": false,
-		},
-		Call: func( call *mcp.Call ) ( result any , err error ) {
-			var args struct {
-				LinkID string `json:"link_id"`
-			}
-			if err = call.Bind( &args ); err != nil { return }
-			if models.RevokeInviteLink( handlers.Store , args.LinkID ) != nil {
-				err = mcp.Refuse( "no such invite link" )
-				return
-			}
-			handlers.Webhooks.Emit( models.EventInviteLinkRevoked , map[string]any{ "link_id": args.LinkID } )
-			result = fiber.Map{ "ok": true }
-			return
-		},
-	} )
+	handlers.registerDeclaredTools( server )
 }
 
-// refusalError hands a shared rule's refusal to MCP in the same words the
-// HTTP route would use. A server-side failure stays a plain error, so it is
-// logged and reported only as "internal error".
-func refusalError( refused *refusal ) ( err error ) {
-	if refused.status >= 500 {
-		err = refused.cause
-		if err == nil {
-			err = fiber.NewError( refused.status , refused.message )
-		}
+// mcpInstructions is what initialize tells the model before any tool (spec
+// MCP-18): the tools are the HTTP API, and when one call at a time is not
+// enough, mint_api_key gives the agent a short-lived key to call that API
+// itself, from a script or a VM. The addresses are the ones this client
+// reached, so they work wherever the app is served.
+func ( handlers *Handlers ) mcpInstructions( c fiber.Ctx ) ( text string ) {
+	base := strings.TrimRight( c.BaseURL() , "/" )
+	text = "These tools are this app's HTTP API, one route each, run with your key's role. " +
+		"For bulk work (many calls), large data, or a route with no tool, call mint_api_key: it returns a short-lived " +
+		"API key (one hour unless you ask for up to 24) and this server's base_url. Use it from a shell, script or VM " +
+		"with the header Authorization: Bearer <credential> against " + base + "/api/..."
+	text += ". The API reference, as Markdown, is at " + base + "/api/api.md (send the same header)"
+	text += ". When the job is done, POST {} to " + base + "/api/keys/self/revoke with that key to revoke it."
+	return
+}
+
+// fileURL is where a file route is, from the address this agent reached /mcp
+// at: the bytes of a file go there over plain HTTP with the same key, never
+// through an MCP message (clients cap those well below a file's size).
+func fileURL( call *mcp.Call , path string ) ( result string ) {
+	result = call.Ctx.BaseURL() + path
+	return
+}
+
+// startedUpload is files_start_upload's answer: the route's, and where and
+// how to send the pieces.
+type startedUpload struct {
+	uploadReply
+	ChunkURL   string `json:"chunk_url"`
+	FinishTool string `json:"finish_tool"`
+	Curl       string `json:"curl"`
+}
+
+// fileDownload is files_download_url's answer.
+type fileDownload struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+	URL  string `json:"url"`
+}
+
+// filesOn is whether the files tools are offered: files.enabled can change
+// while the server runs.
+func ( handlers *Handlers ) filesOn() ( result bool ) {
+	result = handlers.cfg().Files.Enabled
+	return
+}
+
+// startUploadTool is files_start_upload's answer: the route's, and where and
+// how to send the pieces. Uploading and downloading are two steps: a tool
+// says where, and the bytes go to /api/files over HTTP with the same
+// Authorization header.
+func ( handlers *Handlers ) startUploadTool( call *mcp.Call , in *createFileRequest , serve func( fiber.Ctx , *createFileRequest ) ( *uploadReply , error ) ) ( result any , err error ) {
+	reply , serve_err := serve( call.Ctx , in )
+	if _ , err = mcp.Answer( reply , serve_err ); err != nil { return }
+	pieces := fileURL( call , "/api/files/" + reply.ID + "/chunks/" )
+	result = &startedUpload{
+		uploadReply: *reply,
+		ChunkURL:    pieces + "{index}",
+		FinishTool:  "files_finish_upload",
+		Curl: "for ((i = 0; i < " + strconv.Itoa( reply.Chunks ) + "; i++)); do dd if=FILE bs=" + strconv.Itoa( config.FileChunkBytes ) +
+			" skip=$i count=1 2>/dev/null | curl -sf -o /dev/null -H \"Authorization: Bearer $KEY\" -H 'Content-Type: application/octet-stream' --data-binary @- \"" +
+			pieces + "$i\"; done",
+	}
+	return
+}
+
+// downloadURLTool is files_download_url's answer: where the file's bytes are.
+func ( handlers *Handlers ) downloadURLTool( call *mcp.Call , in *fileIDPath ) ( result any , err error ) {
+	reply , serve_err := handlers.getMyFile( call.Ctx , in )
+	if _ , err = mcp.Answer( reply , serve_err ); err != nil { return }
+	if reply.State != models.FileReady {
+		err = mcp.Refuse( "that file has not finished uploading" )
 		return
 	}
-	err = mcp.Refuse( refused.message )
+	result = &fileDownload{ ID: in.FileID , Name: reply.Name , Size: reply.Size , URL: fileURL( call , "/api/files/" + in.FileID + "/download" ) }
 	return
 }

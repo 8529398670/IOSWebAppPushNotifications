@@ -35,8 +35,39 @@
 # An unknown key is an error, not a silently ignored typo.
 
 app:
-  # Shown in the page title and the startup log. [restart]
+  # The app's name where the server needs one: the brand icon and the web
+  # manifest, the startup log, backups, and the MCP server's name. The page
+  # title is not this: it is app.title in language.yaml. [restart]
   name: "iPB"
+
+  # Where this app's source lives, e.g. https://github.com/you/app -- just the
+  # repository, no /tree or /blob path. Links to files in it, such as the API
+  # reference on the API keys card, point there; empty points them at this
+  # server's own copy. scaffold.py fills it from --repo, or from a
+  # github.com/... module path.
+  # [live]
+  repo: ""
+
+  # One line on what this app is for, shown on the About screen. [live]
+  description: ""
+
+  # The app's color: its icon, and the main color of the Mono theme. Empty
+  # picks one of app.look's colors from app.name, the same one every time;
+  # set #rrggbb to choose. [live]
+  accent: ""
+
+  # The letters on the app's icon. Empty takes them from app.name: the first
+  # letters of its first two words ("TodoBoard" and "Todo board" are TB).
+  # One to three letters or digits. To use a logo instead, put a square
+  # static/icon.png (512px or larger) in place. [live]
+  initials: ""
+
+  # How the app looks: style1 or style2. [live]
+  look: "style1"
+
+  # Adds About to the menu: the description above, the version, the source
+  # repository and the API reference. [live]
+  show_about: false
 
 server:
   # 127.0.0.1 answers only this machine, which is what a development run and
@@ -83,26 +114,27 @@ server:
   # Changing it signs everyone out. [restart]
   cookie_name: ipb_session
 
-  # Turn on when a reverse proxy you control is in front (the Docker setup
-  # assumes one), so the rate limiter sees each visitor's address instead of
-  # the proxy's. proxy_header is then believed only on connections from an
-  # address in trusted_proxies -- the address your proxy connects *from*, as
-  # this server sees it -- and read right to left, skipping trusted hops, so
-  # whatever a client wrote further left is ignored. trust_proxy without
-  # trusted_proxies is refused.
+  # The app runs behind Cloudflare Tunnel: cloudflared on the host, the app
+  # in Docker published on docker.bind_address (127.0.0.1), so cloudflared
+  # reaches it from the bridge gateway. Cloudflare sets CF-Connecting-IP to
+  # the visitor's address at its edge, overwriting whatever the visitor sent,
+  # and the header is believed only on connections from an address in
+  # trusted_proxies -- so the logs and the rate limiter see each visitor
+  # rather than everyone as 172.17.0.1. Loopback is listed too, for
+  # cloudflared in front of the bare binary (scripts/run.sh).
   #
-  #   proxy on the same host, bare binary:  [127.0.0.1, "::1"]
-  #   proxy on the host, app in Docker:     [172.16.0.0/12] (the bridge
-  #                                         gateway; check with
-  #                                         `docker network inspect bridge`)
-  #
-  # This only holds if clients cannot reach this server except through the
-  # proxy. With a single-value header (X-Real-IP, CF-Connecting-IP) the proxy
-  # must also overwrite whatever the client sent rather than pass it on.
+  # This only holds while nothing but cloudflared can reach the server from
+  # those addresses: keep docker.bind_address on loopback. A different
+  # Docker network has its own gateway (`docker network inspect bridge`);
+  # list it exactly, not a range -- 172.16.0.0/12 trusts every container. A
+  # range wider than /8 (IPv4) or /16 (IPv6) is refused, and trust_proxy
+  # without trusted_proxies is refused. Behind nginx or Caddy instead, use
+  # proxy_header: X-Forwarded-For, which is read right to left skipping
+  # trusted hops. See references/deploy-cloudflare.md in the webserver skill.
   # [restart]
-  trust_proxy: false
-  trusted_proxies: []
-  proxy_header: X-Forwarded-For
+  trust_proxy: true
+  trusted_proxies: [172.17.0.1, 127.0.0.1, "::1"]
+  proxy_header: CF-Connecting-IP
 
   # The largest request body accepted, and how many requests one address may
   # make per window before getting 429s. Files the page loads (/js, /css,
@@ -135,7 +167,7 @@ server:
   # client that can send a header) can use this app with an API key, at that
   # key's role. Only keys are accepted there, never a browser session. Needs
   # auth.api_keys; false makes /mcp answer 404. [live]
-  mcp: false
+  mcp: true
 
   # Maintenance mode. none is normal running. read_only keeps the app readable
   # and refuses every write; full refuses everything. Either way the owner's
@@ -150,26 +182,55 @@ server:
   # [live]
   announcement: ""
 
+  # Open pages pick up a change to the frontend without anyone pressing
+  # refresh. auto is on for a build with no version stamped serving static/
+  # from disk (scripts/run.sh while you work on it) and off for everything
+  # else; always and never decide it for every build. (Not on/off: YAML
+  # reads those as true/false.)
+  #
+  # Where it is on, an edited stylesheet is swapped into open pages in place.
+  # Any other change -- a script, the markup, a restart onto a new build --
+  # reloads the page at once on a dev build. On a stamped build it waits
+  # instead: the page reloads at the next move to another screen, or offers
+  # a reload after a minute, and never while a dialog, an upload or unsaved
+  # settings are open. Each visible tab keeps one request waiting on the
+  # server; hidden tabs ask nothing. [restart]
+  live_reload: auto
+
 # How long a sign-in lasts, and a login link stays usable. [live]
 # A sign-in that is in use extends itself: session_ttl_seconds counts from the
 # last time it was used, so only an idle one ends then. session_max_age_seconds
 # is the limit on that, counted from signing in, so a stolen cookie cannot be
 # kept alive forever. Set the two equal for a fixed lifetime.
+# login_token_ttl_seconds is how long a one-time login link lasts when whoever
+# makes it does not pick an expiry; multi_use_login_token_ttl_seconds is the
+# same for a link that works more than once.
 auth:
   session_ttl_seconds: 7776000     # 90 days: a phone can go months unopened
   session_max_age_seconds: 31536000 # 1 year
   login_token_ttl_seconds: 1800    # 30 minutes
+  multi_use_login_token_ttl_seconds: 604800 # 7 days
 
   # API keys let a script, a cron job, or another service call the API at the
   # role of the account that owns them, never higher. false closes the surface
   # completely: the Authorization header stops being believed, existing keys
   # stop working (the rows survive), and the endpoints that mint keys 404.
   # [live]
-  api_keys: false
+  api_keys: true
 
   # Lifetime of a new key when the request does not say. A key that never
   # expires has to be asked for (expires_in_days: 0, or `-days 0`). [live]
   api_key_ttl_seconds: 7776000     # 90 days
+
+  # ProjectPortal: the service account the owner connects with Connect on the
+  # Account screen, so the portal manages this app through a key of its own
+  # (see "Portal contract" in the webserver skill). false hides the Connect
+  # card, makes the portal's routes answer 404 and `manage portal-connect`
+  # refuse, drops the portal's capabilities from /api/me, and stops every
+  # service account's key from being believed. The accounts and keys stay, so
+  # switching it back on reconnects the portal with nothing to paste again.
+  # Other API keys are not affected. Off whenever api_keys is off. [live]
+  portal: true
 
   # Password sign-in. true lets any account set a username and password on
   # its own screen, after signing in with a link -- there is still no signup,
@@ -183,8 +244,9 @@ auth:
   # Two-factor sign-in with an authenticator app, which each person turns on
   # for themselves. It is asked for on every browser sign-in -- password,
   # login link, and invite link -- never for an API key. false stops offering
-  # it and stops asking for it; the secrets stay, so switching it back on
-  # restores them. [live]
+  # it and stops asking for it, so accounts that turned it on then sign in
+  # without a code; the secrets stay, so switching it back on restores them.
+  # [live]
   two_factor: true
 
   # Invite links: one link a whole group can join through, and the PINs that
@@ -209,6 +271,18 @@ logs:
   static_assets: false             # also log requests for /js, /css, /vendor files
   ui_clicks: true                  # log every click; screen changes, submits and errors always are
   echo: true                       # print a one-line summary of each request to stdout
+
+# Instances: one server hosting several closed worlds of the same app, each
+# with its own accounts, data and files, none aware of the others. The owner
+# manages them on the Instances screen. These are the defaults every instance
+# gets; the owner can set each one's own limits there. 0 means no limit.
+instances:
+  owner_two_factor_required: true  # [live] the owner needs 2FA before a second instance or a control key
+  purge_after_days: 30             # [live] an archived instance can be restored this long, then it is deleted
+  max_open: 64                     # [restart] instance databases held open at once
+  default_max_accounts: 0          # [live]
+  default_storage_bytes: 0         # [live]
+  default_requests_per_minute: 0   # [live]
 
 # Scheduled backups, written to <app_dir>/backups by the hourly job. They are
 # the same files `manage backup` makes: the database, config.yaml and storage/,
@@ -262,6 +336,13 @@ files:
   quota_bytes_per_user: 1073741824 # [live]
   # An upload that has had nothing new for this long is removed.
   abandoned_upload_hours: 24       # [live]
+
+# Moving one account to another instance of this app (ProjectPortal's "Move to
+# another instance"): the portal exports a bundle here and imports it there.
+transfer:
+  # The largest bundle an import reads, in bytes, both as sent and unpacked.
+  # It is exempt from server.body_limit_bytes. 2147483648 is 2 GiB.
+  max_bytes: 2147483648            # [live]
 
 # [scripts] Read by docker/run.sh, which applies a change the next time it
 # runs. Edit these on the host: inside the container they are read-only.

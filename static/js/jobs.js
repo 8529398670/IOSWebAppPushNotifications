@@ -5,18 +5,15 @@
 // The rows come from the server in full, so a job an app adds shows up here
 // with no change to this file. A job gets a friendlier name from
 // jobs.job_<name> in language.yaml if it has one, and shows its own otherwise.
+//
+// The list is live (changes.js): the server says "jobs" whenever a run starts
+// or finishes, whoever started it, so a run that outlives the request that
+// started it shows its result without the page asking again and again.
 const Jobs = {
-  // How often to look again while something is running here. A run outlives
-  // the request that started it, so the page has to come back for the result.
-  refreshMs: 3000,
-  timer: null,
-
   async init( me ) {
     if ( !me.is_owner ) return;
     Dom.show( Dom.get( "jobs-panel" ) , true );
-    window.addEventListener( "hashchange" , () => {
-      if ( Nav.current() === "jobs" ) this.refresh();
-    } );
+    Changes.watch( "jobs" , { screen: "jobs" , refresh: () => this.refresh() } );
     await this.refresh();
   },
 
@@ -48,8 +45,6 @@ const Jobs = {
   },
 
   async refresh() {
-    window.clearTimeout( this.timer );
-    this.timer = null;
     let payload;
     try {
       payload = await Api.jobs();
@@ -58,21 +53,15 @@ const Jobs = {
       return;
     }
     const body = Dom.get( "jobs-table" ).querySelector( "tbody" );
-    Dom.clear( body );
-    payload.jobs.forEach( ( job ) => {
-      body.appendChild( Dom.el( "tr" , { children: [
+    Dom.swap( body , ...payload.jobs.map( ( job ) => Dom.el( "tr" , { attrs: { "data-key": "job-" + job.name } , children: [
         Dom.el( "td" , { text: this.label( job ) } ),
         Dom.el( "td" , { children: [ this.status( job ) ] } ),
         Dom.el( "td" , { children: [ Dom.when( job.last_finished || job.last_started , I18n.get( "jobs.never" ) ) ] } ),
         Dom.el( "td" , { children: [ Dom.when( job.next_due , I18n.get( "jobs.never" ) ) ] } ),
         Dom.el( "td" , { class: "small" , text: job.last_error || job.last_note || "" } ),
         Dom.el( "td" , { children: [ this.runButton( job ) ] } ),
-      ] } ) );
-    } );
+      ] } ) ) );
     if ( payload.jobs.length === 0 ) Pager.empty( Dom.get( "jobs-table" ) );
-    const running = payload.jobs.some( function ( job ) { return job.running; } );
-    if ( running && Nav.current() === "jobs" ) {
-      this.timer = window.setTimeout( () => this.refresh() , this.refreshMs );
-    }
+    Pager.label( "jobs-table" );
   },
 };

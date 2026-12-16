@@ -51,7 +51,7 @@ var splitName = Migration{
 // oldDatabase writes a database at version 0 holding one old-shaped user.
 func oldDatabase( t *testing.T , cfg *config.Config ) {
 	t.Helper()
-	store , err := openWith( cfg , nil )
+	store , err := openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , nil )
 	if err != nil { t.Fatal( err ) }
 	defer store.Close()
 	if err := store.Put( BucketUsers , []byte( "1" ) , legacyUser{ Name: "Ada Lovelace" } ); err != nil { t.Fatal( err ) }
@@ -69,7 +69,7 @@ func TestAnOldDatabaseUpgradesAndIsKept( t *testing.T ) {
 	cfg := migrationConfig( t )
 	oldDatabase( t , cfg )
 
-	store , err := openWith( cfg , []Migration{ splitName } )
+	store , err := openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , []Migration{ splitName } )
 	if err != nil { t.Fatal( err ) }
 	version , _ := store.SchemaVersion()
 	if version != 1 { t.Fatalf( "version %d" , version ) }
@@ -83,7 +83,7 @@ func TestAnOldDatabaseUpgradesAndIsKept( t *testing.T ) {
 	if err := CheckFile( saved[ 0 ] , cfg.SecretKey , true ); err != nil { t.Fatalf( "the kept copy does not read: %v" , err ) }
 
 	// Already there: nothing runs, nothing more is kept.
-	store , err = openWith( cfg , []Migration{ { Name: "split name" , Up: func( *Tx ) error { t.Fatal( "ran twice" ); return nil } } } )
+	store , err = openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , []Migration{ { Name: "split name" , Up: func( *Tx ) error { t.Fatal( "ran twice" ); return nil } } } )
 	if err != nil { t.Fatal( err ) }
 	store.Close()
 	if len( kept( t , cfg ) ) != 1 { t.Fatal( "a copy was kept with nothing to do" ) }
@@ -101,12 +101,12 @@ func TestAFailedStepChangesNothingAndIsTriedAgain( t *testing.T ) {
 		},
 	}
 	second := Migration{ Name: "never reached" , Up: func( *Tx ) error { t.Fatal( "ran past a failure" ); return nil } }
-	if _ , err := openWith( cfg , []Migration{ splitName , broken , second } ); err == nil || strings.Contains( err.Error() , "breaks half way" ) == false {
+	if _ , err := openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , []Migration{ splitName , broken , second } ); err == nil || strings.Contains( err.Error() , "breaks half way" ) == false {
 		t.Fatalf( "failed migration: %v" , err )
 	}
 
 	// The step before it stands, and the one that failed left no trace.
-	store , err := openWith( cfg , []Migration{ splitName } )
+	store , err := openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , []Migration{ splitName } )
 	if err != nil { t.Fatal( err ) }
 	defer store.Close()
 	version , _ := store.SchemaVersion()
@@ -118,17 +118,17 @@ func TestAFailedStepChangesNothingAndIsTriedAgain( t *testing.T ) {
 
 func TestANewerDatabaseIsRefused( t *testing.T ) {
 	cfg := migrationConfig( t )
-	store , err := openWith( cfg , []Migration{ splitName , splitName } )
+	store , err := openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , []Migration{ splitName , splitName } )
 	if err != nil { t.Fatal( err ) }
 	store.Close()
-	if _ , err := openWith( cfg , []Migration{ splitName } ); err == nil || strings.Contains( err.Error() , "newer" ) == false {
+	if _ , err := openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , []Migration{ splitName } ); err == nil || strings.Contains( err.Error() , "newer" ) == false {
 		t.Fatalf( "newer database: %v" , err )
 	}
 }
 
 func TestANewDatabaseIsStampedWithoutRunningAnything( t *testing.T ) {
 	cfg := migrationConfig( t )
-	store , err := openWith( cfg , []Migration{ { Name: "must not run" , Up: func( *Tx ) error { t.Fatal( "ran on a new database" ); return nil } } } )
+	store , err := openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , []Migration{ { Name: "must not run" , Up: func( *Tx ) error { t.Fatal( "ran on a new database" ); return nil } } } )
 	if err != nil { t.Fatal( err ) }
 	defer store.Close()
 	if version , _ := store.SchemaVersion(); version != 1 { t.Fatalf( "version %d" , version ) }
@@ -151,7 +151,7 @@ func TestNoMigrationsChangesNothingForADeployedDatabase( t *testing.T ) {
 // leave it alone.
 func TestTheVersionSurvivesARekey( t *testing.T ) {
 	cfg := migrationConfig( t )
-	store , err := openWith( cfg , []Migration{ splitName } )
+	store , err := openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , []Migration{ splitName } )
 	if err != nil { t.Fatal( err ) }
 	store.Put( BucketUsers , []byte( "1" ) , splitUser{ First: "Ada" } )
 	store.Close()
@@ -161,7 +161,7 @@ func TestTheVersionSurvivesARekey( t *testing.T ) {
 	same := func( _ string , plain []byte ) ( []byte , error ) { return plain , nil }
 	if err := Rekey( cfg.DatabasePath , cfg.SecretKey , new_key , true , same ); err != nil { t.Fatal( err ) }
 	cfg.SecretKey = new_key
-	store , err = openWith( cfg , []Migration{ splitName } )
+	store , err = openWith( cfg.DatabasePath , cfg.SecretKey , cfg.EncryptAtRest , []Migration{ splitName } )
 	if err != nil { t.Fatal( err ) }
 	defer store.Close()
 	if version , _ := store.SchemaVersion(); version != 1 { t.Fatalf( "version %d" , version ) }

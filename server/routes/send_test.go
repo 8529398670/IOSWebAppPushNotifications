@@ -1,6 +1,8 @@
 package routes
 
 import (
+	io "io"
+	os "os"
 	http "net/http"
 	url "net/url"
 	strings "strings"
@@ -8,7 +10,9 @@ import (
 
 	fiber "github.com/gofiber/fiber/v3"
 
+	language "ipb/server/language"
 	models "ipb/server/models"
+	static "ipb/server/static"
 )
 
 type sendFixture struct {
@@ -161,8 +165,9 @@ func TestOnlyTheMakerOrAnAdminChangesAnApp( t *testing.T ) {
 	alice := fixture.signIn( t , fixture.alice.ID )
 	path := "/api/apps/" + fixture.app_id
 
-	for _ , action := range []string{ "/rename" , "/rotate-token" , "/delete" } {
-		if status , _ := send( t , alice , path+action , fiber.Map{ "name": "Mine" } ); status != 404 {
+	bodies := map[ string ]fiber.Map{ "/rename": { "name": "Mine" } , "/rotate-token": {} , "/delete": {} }
+	for action , body := range bodies {
+		if status , _ := send( t , alice , path+action , body ); status != 404 {
 			t.Fatalf( "%s: %d" , action , status )
 		}
 	}
@@ -272,18 +277,62 @@ func TestInstallLinks( t *testing.T ) {
 	status , link := send( t , fixture.owner_browser , "/api/push/install-link" , fiber.Map{} )
 	if status != 200 { t.Fatalf( "%d" , status ) }
 	path := link[ "install_path" ].( string )
-	if strings.HasPrefix( path , "/i/" ) == false || strings.HasSuffix( path , "/" ) == false { t.Fatalf( "%q" , path ) }
+	if strings.HasPrefix( path , "/install/" ) == false || strings.HasSuffix( path , "/" ) == false { t.Fatalf( "%q" , path ) }
 
-	request , _ := http.NewRequest( http.MethodGet , strings.TrimSuffix( path , "/" ) , nil )
+	fixture.handlers.Static , _ = static.New( os.DirFS( "../../static" ) )
+	request , _ := http.NewRequest( http.MethodGet , path , nil )
 	response , err := fixture.app.Test( request )
 	if err != nil { t.Fatal( err ) }
-	if response.StatusCode != 302 { t.Fatalf( "no slash: %d" , response.StatusCode ) }
-
-	request , _ = http.NewRequest( http.MethodGet , path , nil )
-	if response , err = fixture.app.Test( request ); err != nil { t.Fatal( err ) }
+	page , _ := io.ReadAll( response.Body )
+	if strings.Contains( string( page ) , `<link rel="manifest" href="` + path + `manifest.webmanifest" />` ) == false {
+		t.Fatal( "the page does not link its own manifest" )
+	}
 	if response.StatusCode != 200 || response.Header.Get( "Referrer-Policy" ) != "no-referrer" {
 		t.Fatalf( "%d %q" , response.StatusCode , response.Header.Get( "Referrer-Policy" ) )
 	}
+}
+
+// The manifest is how the sign-in reaches a new Home Screen install.
+func TestAnInstallLinksManifestCarriesItsSignIn( t *testing.T ) {
+	fixture := newSendFixture( t )
+	lang , err := language.Parse( readConfig( t , "language.yaml" ) )
+	if err != nil { t.Fatal( err ) }
+	fixture.handlers.Language = lang
+	_ , link := send( t , fixture.owner_browser , "/api/push/install-link" , fiber.Map{} )
+	path := link[ "install_path" ].( string )
+	credential := strings.Trim( strings.TrimPrefix( path , "/install/" ) , "/" )
+
+	status , manifest := fixture.browser().do( t , http.MethodGet , path + "manifest.webmanifest" , nil )
+	if status != 200 || manifest[ "start_url" ] != "/?credential=" + credential { t.Fatalf( "%d %v" , status , manifest ) }
+	if status , manifest = fixture.browser().do( t , http.MethodGet , "/manifest.webmanifest" , nil ); status != 200 || manifest[ "start_url" ] != "/" {
+		t.Fatalf( "%d %v" , status , manifest )
+	}
+
+	phone := fixture.browser()
+	if status , _ = phone.post( t , "/api/login" , fiber.Map{ "credential": credential } ); status != 200 { t.Fatalf( "%d" , status ) }
+	if phone.signedIn( t ) == false { t.Fatal( "the new install is not signed in" ) }
+}
+
+// A token sends in the instance it was made in, and a key from another one is
+// nobody there.
+func TestATokenStaysInItsInstance( t *testing.T ) {
+	fixture := newSendFixture( t )
+	other , err := fixture.handlers.Instances.Create( "Other" )
+	if err != nil { t.Fatal( err ) }
+	store , release , err := fixture.handlers.Instances.Acquire( other.IID )
+	if err != nil { t.Fatal( err ) }
+	defer release()
+	bea , err := models.CreateUser( store , "Bea" , models.RoleUser )
+	if err != nil { t.Fatal( err ) }
+	_ , other_token , err := models.CreatePushApp( store , bea.ID , "Elsewhere" )
+	if err != nil { t.Fatal( err ) }
+	prefs , err := models.GetPushPrefs( store , bea.ID )
+	if err != nil { t.Fatal( err ) }
+
+	if status , _ := fixture.sendAs( t , fiber.Map{ "token": fixture.token , "user": prefs.UserKey , "message": "x" } ); status != 400 { t.Fatalf( "%d" , status ) }
+	if status , _ := fixture.sendAs( t , fiber.Map{ "token": other_token , "user": fixture.alice_key , "message": "x" } ); status != 400 { t.Fatalf( "%d" , status ) }
+	if status , _ := fixture.sendAs( t , fiber.Map{ "token": other_token , "user": prefs.UserKey , "message": "x" } ); status != 200 { t.Fatalf( "%d" , status ) }
+	if fixture.inboxCount( t , fixture.alice.ID ) != 0 { t.Fatal( "a message crossed instances" ) }
 }
 
 // The sound picker takes any file on an iPhone, so this is the only thing

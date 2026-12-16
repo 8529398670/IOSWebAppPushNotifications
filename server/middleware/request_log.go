@@ -4,7 +4,6 @@ import (
 	fmt "fmt"
 	log "log"
 	url "net/url"
-	path "path"
 	strings "strings"
 	time "time"
 
@@ -37,7 +36,7 @@ func RequestLog( logger *logs.Logger ) ( handler fiber.Handler ) {
 			return
 		}
 		settings := logger.Settings()
-		if skipRequestLog( c , settings ) {
+		if skipRequestLog( c.Method() , c.Path() , settings ) {
 			err = c.Next()
 			return
 		}
@@ -66,28 +65,19 @@ func RequestLog( logger *logs.Logger ) ( handler fiber.Handler ) {
 	return
 }
 
-func skipRequestLog( c fiber.Ctx , settings config.LogsConfig ) ( skip bool ) {
-	request_path := c.Path()
+// skipRequestLog is whether a request is left out of the request log. It
+// reads the path as the router does (normalisedPath): matched raw, "/API/Health"
+// was logged where "/api/health" was not.
+func skipRequestLog( method string , raw_path string , settings config.LogsConfig ) ( skip bool ) {
+	request_path := normalisedPath( raw_path )
 	switch {
 	case request_path == "/api/logs/events" , request_path == "/api/health" , request_path == "/api/ready" , request_path == "/metrics":
 		skip = true
 	case strings.HasPrefix( request_path , "/api/owner/logs" ):
 		skip = true
-	case settings.StaticAssets == false && staticAsset( c.Method() , request_path ):
+	case settings.StaticAssets == false && staticAsset( method , request_path ):
 		skip = true
 	}
-	return
-}
-
-// staticAsset is a file the page loads (/js/app.js, /vendor/...), as opposed
-// to the page itself, an API call, or a login or invite link -- whose
-// credential can contain a dot, which is why those are ruled out first.
-func staticAsset( method string , request_path string ) ( result bool ) {
-	if method != fiber.MethodGet && method != fiber.MethodHead { return }
-	for _ , prefix := range []string{ "/api/" , "/login/" , "/join/" , "/mcp" } {
-		if strings.HasPrefix( request_path , prefix ) { return }
-	}
-	result = path.Ext( request_path ) != ""
 	return
 }
 
@@ -113,6 +103,7 @@ func recordRequest( c fiber.Ctx , logger *logs.Logger , settings config.LogsConf
 			Referer:  redactReferer( c.Get( fiber.HeaderReferer ) ),
 		},
 		Msg: logs.Truncate( message , 500 ),
+		Scope: security.ScopeFrom( c ),
 	}
 	switch {
 	case status >= 500:

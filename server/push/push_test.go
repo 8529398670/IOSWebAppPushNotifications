@@ -86,7 +86,7 @@ func TestSubscriptionGone( t *testing.T ) {
 // length can still be too big.
 func TestPayloadFitsWhateverTheMessage( t *testing.T ) {
 	for _ , body := range []string{ strings.Repeat( "<" , 1024 ) , strings.Repeat( "\n" , 1024 ) , strings.Repeat( "é" , 3000 ) , strings.Repeat( "\"" , 6000 ) } {
-		raw , err := Payload( Notification{ Title: "Doorbell" , Body: body , Navigate: "https://x.example/#inbox" } )
+		raw , err := Payload( Notification{ Title: "Doorbell" , Body: body , Navigate: "https://x.example/inbox" } )
 		if err != nil { t.Fatal( err ) }
 		if len( raw ) > encryption.WebPushMaxPlainText { t.Fatalf( "%d bytes" , len( raw ) ) }
 	}

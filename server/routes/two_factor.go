@@ -5,6 +5,7 @@ import (
 
 	fiber "github.com/gofiber/fiber/v3"
 
+	apidoc "ipb/server/apidoc"
 	logs "ipb/server/logs"
 	models "ipb/server/models"
 	security "ipb/server/security"
@@ -24,8 +25,15 @@ type finishSignInRequest struct {
 }
 
 type codeRequest struct {
-	Code      string `json:"code"`
-	CSRFToken string `json:"csrf_token"`
+	Code string `json:"code"`
+}
+
+type startTwoFactorReply struct {
+	Secret string `json:"secret"`
+}
+
+type recoveryCodesReply struct {
+	RecoveryCodes []string `json:"recovery_codes"`
 }
 
 // RequireTwoFactor makes setting up 2FA answer 404 while auth.two_factor is
@@ -40,149 +48,155 @@ func ( handlers *Handlers ) RequireTwoFactor( c fiber.Ctx ) ( err error ) {
 	return
 }
 
-func tooMany( c fiber.Ctx , code string ) ( err error ) {
-	err = c.Status( fiber.StatusTooManyRequests ).JSON( fiber.Map{ "error": code } )
-	return
-}
-
-// FinishSignIn is the second half of a sign-in. No CSRF token, for the same
+// finishSignIn is the second half of a sign-in. No CSRF token, for the same
 // reason as /api/login: there is no session yet to hold one, and the JSON body
-// rule guards it the same way.
-func ( handlers *Handlers ) FinishSignIn( c fiber.Ctx ) ( err error ) {
-	if sameOriginJSON( c ) == false {
-		err = forbidden( c , "login must be submitted from this site's own login page" )
-		return
+// rule (sameOrigin, in routes.go) guards it the same way.
+//
+// @route("POST /api/login/two-factor", summary="Finish a sign-in with a code",
+//     tag="Sign-in", access=PUBLIC, feature="two_factor", no_switch=True, use=[sameOrigin( loginElsewhere )],
+// )
+func ( handlers *Handlers ) finishSignIn( c fiber.Ctx , in *finishSignInRequest ) ( reply *okReply , err error ) {
+	// The challenge names its instance, like the link or password before it.
+	user_id , ok := uint64( 0 ) , false
+	if store , bind_err := handlers.Guard.Bind( c , in.Challenge ); bind_err == nil {
+		user_id , ok = models.ChallengeUserID( store , in.Challenge )
 	}
-	var body finishSignInRequest
-	if c.Bind().JSON( &body ) != nil {
-		err = badRequest( c , "malformed request body" )
-		return
-	}
-	user_id , ok := models.ChallengeUserID( handlers.Store , body.Challenge )
 	if ok == false {
-		err = badRequest( c , "challenge_invalid" )
+		err = refuse( fiber.StatusBadRequest , "challenge_invalid" )
 		return
 	}
-	if handlers.Codes.Locked( user_id ) {
-		err = tooMany( c , "two_factor_locked" )
+	// Reserved before the code is checked, so guesses sent in parallel
+	// cannot all get past the lockout (see models.AttemptGuard).
+	if handlers.Codes.Reserve( security.AccountKey( c , user_id ) ) == false {
+		err = refuse( fiber.StatusTooManyRequests , "two_factor_locked" )
 		return
 	}
+	outcome := models.AttemptVoid
+	defer func() { handlers.Codes.Settle( security.AccountKey( c , user_id ) , outcome ) }()
 
 	cfg := handlers.cfg()
-	signed , method , finish_err := models.FinishChallenge( handlers.Store , body.Challenge , body.Code , cfg.SessionTTL , cfg.SecretKey )
+	signed , method , finish_err := models.FinishChallenge( handlers.store( c ) , in.Challenge , in.Code , cfg.SessionTTL )
 	switch {
 	case errors.Is( finish_err , models.ErrChallengeInvalid ):
-		err = badRequest( c , "challenge_invalid" )
+		err = refuse( fiber.StatusBadRequest , "challenge_invalid" )
 		return
 	case errors.Is( finish_err , models.ErrWrongCode ):
-		handlers.Codes.Record( user_id , false )
-		handlers.auditAs( c , handlers.logUser( user_id , "anon" ) , logs.KindAuth , logs.LevelWarn , "wrong two-factor code" , nil )
-		err = forbidden( c , "two_factor_wrong" )
+		outcome = models.AttemptFailed
+		handlers.auditAs( c , handlers.logUser( c , user_id , "anon" ) , logs.KindAuth , logs.LevelWarn , "wrong two-factor code" , nil )
+		err = refuse( fiber.StatusForbidden , "two_factor_wrong" )
 		return
 	case finish_err != nil:
-		err = serverError( c , finish_err )
+		err = finish_err
 		return
 	}
-	handlers.Codes.Record( user_id , true )
+	outcome = models.AttemptPassed
 	message := "signed in with a two-factor code"
 	if method == models.CodeMethodRecovery { message = "signed in with a recovery code" }
-	handlers.auditAs( c , handlers.logUser( user_id , security.MethodSession ) , logs.KindAuth , logs.LevelInfo , message , nil )
-	err = handlers.signInResponse( c , signed , fiber.Map{ "ok": true } , fiber.StatusOK )
+	issuer , detail := handlers.issuer( c , signed.IssuedBy )
+	if issuer != "" { message += ", through a link issued by " + issuer }
+	handlers.auditAs( c , handlers.logUser( c , user_id , security.MethodSession ) , logs.KindAuth , logs.LevelInfo , message , detail )
+	if _ , err = handlers.signIn( c , signed ); err != nil { return }
+	reply = &okReply{ Ok: true }
 	return
 }
 
-// StartTwoFactor makes a new secret for the person's authenticator app. The
+// startTwoFactor makes a new secret for the person's authenticator app. The
 // page builds the QR code from it, so nothing about it is stored as anything
 // but cipher text and it is shown only here.
-func ( handlers *Handlers ) StartTwoFactor( c fiber.Ctx ) ( err error ) {
-	var body csrfOnlyRequest
-	if c.Bind().JSON( &body ) != nil {
-		err = badRequest( c , "malformed request body" )
+//
+// @route("POST /api/account/two-factor/start", summary="Begin two-factor setup",
+//     tag="Account", access=SESSION_ONLY, feature="two_factor", errors=(409,),
+// )
+func ( handlers *Handlers ) startTwoFactor( c fiber.Ctx , in *apidoc.None ) ( reply *startTwoFactorReply , err error ) {
+	if refused := keyBornRefusal( c ); refused != nil {
+		err = refused
 		return
 	}
-	if handlers.Guard.CheckCSRF( c , body.CSRFToken ) == false {
-		err = forbidden( c , "invalid csrf token" )
-		return
-	}
-	secret , start_err := models.StartTwoFactorSetup( handlers.Store , security.UserFrom( c ).ID , handlers.cfg().SecretKey )
+	secret , start_err := models.StartTwoFactorSetup( handlers.store( c ) , security.UserFrom( c ).ID )
 	if errors.Is( start_err , models.ErrTwoFactorOn ) {
-		err = conflict( c , "two_factor_on" , nil )
+		err = refuse( fiber.StatusConflict , "two_factor_on" )
 		return
 	}
 	if start_err != nil {
-		err = serverError( c , start_err )
+		err = start_err
 		return
 	}
-	err = c.JSON( fiber.Map{ "secret": secret } )
+	reply = &startTwoFactorReply{ Secret: secret }
 	return
 }
 
-// ConfirmTwoFactor takes the code that proves the app has the secret, and
+// confirmTwoFactor takes the code that proves the app has the secret, and
 // answers with the recovery codes, which are never shown again.
-func ( handlers *Handlers ) ConfirmTwoFactor( c fiber.Ctx ) ( err error ) {
-	var body codeRequest
-	if c.Bind().JSON( &body ) != nil {
-		err = badRequest( c , "malformed request body" )
-		return
-	}
-	if handlers.Guard.CheckCSRF( c , body.CSRFToken ) == false {
-		err = forbidden( c , "invalid csrf token" )
+//
+// @route("POST /api/account/two-factor/confirm", summary="Turn two-factor on",
+//     tag="Account", access=SESSION_ONLY, feature="two_factor", errors=(409,),
+// )
+func ( handlers *Handlers ) confirmTwoFactor( c fiber.Ctx , in *codeRequest ) ( reply *recoveryCodesReply , err error ) {
+	if refused := keyBornRefusal( c ); refused != nil {
+		err = refused
 		return
 	}
 	user_id := security.UserFrom( c ).ID
-	if handlers.Codes.Locked( user_id ) {
-		err = tooMany( c , "two_factor_locked" )
+	if handlers.Codes.Reserve( security.AccountKey( c , user_id ) ) == false {
+		err = refuse( fiber.StatusTooManyRequests , "two_factor_locked" )
 		return
 	}
-	codes , confirm_err := models.ConfirmTwoFactorSetup( handlers.Store , user_id , body.Code , handlers.cfg().SecretKey )
+	outcome := models.AttemptVoid
+	defer func() { handlers.Codes.Settle( security.AccountKey( c , user_id ) , outcome ) }()
+	keep := ""
+	if actor := security.ActorFrom( c ); actor.Session != nil { keep = actor.Session.ID }
+	codes , confirm_err := models.ConfirmTwoFactorSetup( handlers.store( c ) , user_id , in.Code , keep )
 	switch {
 	case errors.Is( confirm_err , models.ErrTwoFactorOn ):
-		err = conflict( c , "two_factor_on" , nil )
+		err = refuse( fiber.StatusConflict , "two_factor_on" )
 		return
 	case errors.Is( confirm_err , models.ErrWrongCode ):
-		handlers.Codes.Record( user_id , false )
-		err = forbidden( c , "two_factor_wrong" )
+		outcome = models.AttemptFailed
+		err = refuse( fiber.StatusForbidden , "two_factor_wrong" )
 		return
 	case confirm_err != nil:
-		err = serverError( c , confirm_err )
+		err = confirm_err
 		return
 	}
-	handlers.Codes.Record( user_id , true )
+	outcome = models.AttemptPassed
 	handlers.audit( c , logs.KindAuth , "two-factor sign-in turned on" , nil )
-	err = c.JSON( fiber.Map{ "recovery_codes": codes } )
+	reply = &recoveryCodesReply{ RecoveryCodes: codes }
 	return
 }
 
-func ( handlers *Handlers ) DisableTwoFactor( c fiber.Ctx ) ( err error ) {
-	var body codeRequest
-	if c.Bind().JSON( &body ) != nil {
-		err = badRequest( c , "malformed request body" )
-		return
-	}
-	if handlers.Guard.CheckCSRF( c , body.CSRFToken ) == false {
-		err = forbidden( c , "invalid csrf token" )
+// disableTwoFactor switches it off again, given a code: a session alone is
+// not enough to remove what protects the account.
+//
+// @route("POST /api/account/two-factor/disable", summary="Turn two-factor off",
+//     tag="Account", access=SESSION_ONLY, feature="two_factor", errors=(409,),
+// )
+func ( handlers *Handlers ) disableTwoFactor( c fiber.Ctx , in *codeRequest ) ( reply *okReply , err error ) {
+	if refused := keyBornRefusal( c ); refused != nil {
+		err = refused
 		return
 	}
 	user_id := security.UserFrom( c ).ID
-	if handlers.Codes.Locked( user_id ) {
-		err = tooMany( c , "two_factor_locked" )
+	if handlers.Codes.Reserve( security.AccountKey( c , user_id ) ) == false {
+		err = refuse( fiber.StatusTooManyRequests , "two_factor_locked" )
 		return
 	}
-	disable_err := models.DisableTwoFactor( handlers.Store , user_id , body.Code , handlers.cfg().SecretKey )
+	outcome := models.AttemptVoid
+	defer func() { handlers.Codes.Settle( security.AccountKey( c , user_id ) , outcome ) }()
+	disable_err := models.DisableTwoFactor( handlers.store( c ) , user_id , in.Code )
 	switch {
 	case errors.Is( disable_err , models.ErrTwoFactorOff ):
-		err = conflict( c , "two_factor_off" , nil )
+		err = refuse( fiber.StatusConflict , "two_factor_off" )
 		return
 	case errors.Is( disable_err , models.ErrWrongCode ):
-		handlers.Codes.Record( user_id , false )
-		err = forbidden( c , "two_factor_wrong" )
+		outcome = models.AttemptFailed
+		err = refuse( fiber.StatusForbidden , "two_factor_wrong" )
 		return
 	case disable_err != nil:
-		err = serverError( c , disable_err )
+		err = disable_err
 		return
 	}
-	handlers.Codes.Record( user_id , true )
+	outcome = models.AttemptPassed
 	handlers.audit( c , logs.KindAuth , "two-factor sign-in turned off" , nil )
-	err = c.JSON( fiber.Map{ "ok": true } )
+	reply = &okReply{ Ok: true }
 	return
 }

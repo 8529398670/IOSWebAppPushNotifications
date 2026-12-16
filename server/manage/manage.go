@@ -28,6 +28,7 @@ import (
 	fmt "fmt"
 	os "os"
 	filepath "path/filepath"
+	strings "strings"
 	time "time"
 
 	backup "ipb/server/backup"
@@ -35,6 +36,7 @@ import (
 	config "ipb/server/config"
 	control "ipb/server/control"
 	db "ipb/server/db"
+	instances "ipb/server/instances"
 	logs "ipb/server/logs"
 	models "ipb/server/models"
 	rotate "ipb/server/rotate"
@@ -43,17 +45,25 @@ import (
 const usage = `manage -- account administration for iPB
 
 Usage:
-  bootstrap-admin -name "Ada"        create the first admin + login link
-  create-login    -name "Grace" -role user
-  reissue-login   -user-id 3         fresh link for an existing user
+  list-instances                     id, name, status of every instance
+  migrate-instances [--dry-run]      move a server from before instances into one (server stopped)
+  restore-instance -from path -yes [-instance id] [-key-file path]
+                                     put one instance's export back; the others keep serving
+  bootstrap-admin -name "Ada"        create the first owner-level admin + login link (the "c" account)
+  create-login    -name "Grace" -role user [-uses 5|unlimited] [-expires 7d|never]
+  reissue-login   -user-id 3 [-uses 5|unlimited] [-expires 7d|never]
+                                     fresh link for an existing user; once and
+                                     30 minutes unless -uses/-expires say otherwise
   list-users                         id, name, role, status
-  set-disabled    -user-id 3 -disabled=true
+  set-disabled    -user-id 3 [-enable]
+                                     disable an account; -enable turns it back on
   revoke-access   -user-id 3         end every session, login link and API key
   reset-2fa       -user-id 3         take two-factor sign-in off an account
   delete-user     -user-id 3 -yes    remove the account and everything it held
   transfer-owner  -user-id 3         make another enabled admin the owner
   list-keys       [-user-id 3]       API keys, whose they are, when last used
   create-key      -user-id 3 -name "CI" [-role user] [-days 90]
+  portal-connect  [-name ProjectPortal] [-days 365]   ProjectPortal's own account and admin key
   revoke-key      -key-id abc123     kill one API key now, keep its record
   delete-key      -key-id abc123     kill one API key now and remove its record
   create-invite   -user-id 1 -label "Book club" [-uses 10] [-days 30]
@@ -88,9 +98,16 @@ rotate-key re-encrypts the database, two-factor secrets and the activity log,
 and everyone has to sign in again. The old key stays as
 secret.key.retired-<time>, because every backup made before it still needs it.
 
+Global flag, before or after the command name:
+  --instance <id>                    which instance's accounts a command acts on.
+                                     Needed for the account commands when there is more than one
+                                     instance; --instance c is the owner's own account.
+                                     bootstrap-admin, transfer-owner, list-instances and
+                                     portal-connect without --instance use the owner's account.
+
 Reachable two ways, identical either way:
   ./ipb manage list-users     (the single portable binary)
-  ./manage list-users                      (the standalone tool in the image)
+  docker exec <name> /app/server manage list-users     (in the container)
 
 These work whether or not the server is running. With the server up the
 command is sent to it over the control socket; with the server stopped the database is opened directly.
@@ -106,6 +123,13 @@ func Usage() {
 	fmt.Print( usage )
 }
 
+// UsageText is the same list as a string, for an entry point that prints it
+// somewhere other than stdout.
+func UsageText() ( text string ) {
+	text = usage
+	return
+}
+
 // backend is the small set of operations the commands need. Having both a
 // control-socket implementation and a direct-database one behind one
 // interface is what keeps each command written a single time -- the
@@ -115,8 +139,8 @@ func Usage() {
 // the shape that survives the socket; the direct implementation converts.
 type backend interface {
 	ListUsers() ( users []control.UserResponse , err error )
-	CreateUser( display_name string , role string ) ( user control.UserResponse , err error )
-	ReissueLogin( user_id uint64 ) ( user control.UserResponse , err error )
+	CreateUser( display_name string , role string , link models.LoginLinkRequest ) ( user control.UserResponse , err error )
+	ReissueLogin( user_id uint64 , link models.LoginLinkRequest ) ( user control.UserResponse , err error )
 	SetDisabled( user_id uint64 , disabled bool ) ( user control.UserResponse , err error )
 	RevokeAccess( user_id uint64 ) ( revoked models.Revoked , err error )
 	ResetTwoFactor( user_id uint64 ) ( err error )
@@ -124,17 +148,21 @@ type backend interface {
 	TransferOwner( user_id uint64 ) ( user control.UserResponse , err error )
 	ListAPIKeys( user_id uint64 ) ( keys []control.APIKeyResponse , err error )
 	CreateAPIKey( user_id uint64 , name string , role string , expires_in_days *int ) ( key control.APIKeyResponse , err error )
+	PortalConnect( name string , days int ) ( key control.APIKeyResponse , err error )
 	RevokeAPIKey( key_id string ) ( key control.APIKeyResponse , err error )
 	DeleteAPIKey( key_id string ) ( key control.APIKeyResponse , err error )
 	CreateInviteLink( user_id uint64 , label string , max_uses int , days int ) ( link control.InviteLinkResponse , err error )
 	Backup( options backup.Options ) ( result backup.Result , err error )
 	AnyAdminExists() ( result bool , err error )
+	ListInstances() ( list []instances.Instance , err error )
 	Close() ( err error )
 	Route() ( description string )
 }
 
 // Run executes one subcommand. arguments is everything after "manage".
 func Run( arguments []string ) ( err error ) {
+	scope , arguments , err := parseScope( arguments )
+	if err != nil { return }
 	if len( arguments ) < 1 {
 		Usage()
 		err = fmt.Errorf( "no command given" )
@@ -184,7 +212,33 @@ func Run( arguments []string ) ( err error ) {
 		return
 	}
 
-	back , err := connect( cfg )
+	// "restore-instance" takes its instance from the file, so it needs no
+	// scope: a running server does it, or with none the files are opened here.
+	if command == "restore-instance" {
+		err = commandRestoreInstance( cfg , scope , rest )
+		return
+	}
+
+	// "migrate-instances" works on the files, so the server must be stopped.
+	if command == "migrate-instances" {
+		err = commandMigrateInstances( cfg , rest )
+		return
+	}
+
+	// The owner's account lives in control.db, so these never take their
+	// scope from the instance flag's absence.
+	switch command {
+	case "bootstrap-admin" , "transfer-owner" , "list-instances":
+		if scope == "" { scope = instances.ControlScope }
+		if command != "list-instances" && scope != instances.ControlScope {
+			err = fmt.Errorf( "%s acts on the owner's account, so it takes no --instance other than c" , command )
+			return
+		}
+	case "portal-connect":
+		if scope == "" { scope = instances.ControlScope }
+	}
+
+	back , err := connect( cfg , scope )
 	if err != nil { return }
 	defer back.Close()
 
@@ -200,6 +254,8 @@ func Run( arguments []string ) ( err error ) {
 		err = commandCreateLogin( back , cfg , rest )
 	case "reissue-login":
 		err = commandReissueLogin( back , cfg , rest )
+	case "list-instances":
+		err = commandListInstances( back )
 	case "list-users":
 		err = commandListUsers( back )
 	case "set-disabled":
@@ -216,6 +272,8 @@ func Run( arguments []string ) ( err error ) {
 		err = commandListKeys( back , rest )
 	case "create-key":
 		err = commandCreateKey( back , cfg , rest )
+	case "portal-connect":
+		err = commandPortalConnect( back , cfg , rest )
 	case "revoke-key":
 		err = commandRevokeKey( back , rest )
 	case "delete-key":
@@ -231,16 +289,42 @@ func Run( arguments []string ) ( err error ) {
 	return
 }
 
+// parseScope takes --instance <id> (or --instance=<id>) out of the
+// arguments, wherever it stands, so no command has to know about it.
+func parseScope( arguments []string ) ( scope string , rest []string , err error ) {
+	rest = []string{}
+	for index := 0; index < len( arguments ); index++ {
+		argument := arguments[ index ]
+		switch {
+		case argument == "--instance" || argument == "-instance":
+			if index + 1 >= len( arguments ) {
+				err = fmt.Errorf( "--instance needs an instance id, or c for the owner's own account" )
+				return
+			}
+			index++
+			scope = arguments[ index ]
+		case strings.HasPrefix( argument , "--instance=" ):
+			scope = strings.TrimPrefix( argument , "--instance=" )
+		default:
+			rest = append( rest , argument )
+		}
+	}
+	if scope != "" && scope != instances.ControlScope && instances.ValidIID( scope ) == false {
+		err = fmt.Errorf( "--instance must be an instance id, or c for the owner's own account" )
+	}
+	return
+}
+
 // connect prefers a running server and falls back to the database file.
 //
 // The fallback is not a workaround, it is the point: on a fresh install there
 // is no server yet, and `bootstrap-admin` has to work before anything else
 // exists. The failure message names both routes, because "database is locked"
 // on its own sends people hunting for the wrong problem.
-func connect( cfg *config.Config ) ( back backend , err error ) {
-	client , dial_err := control.Dial( cfg )
+func connect( cfg *config.Config , scope string ) ( back backend , err error ) {
+	client , dial_err := control.Dial( cfg , scope )
 	if dial_err == nil {
-		back = &controlBackend{ client: client , path: cfg.ControlSocketPath }
+		back = &controlBackend{ client: client , path: cfg.ControlSocketPath , scope: scope }
 		return
 	}
 	if errors.Is( dial_err , control.ErrNoServer ) == false {
@@ -248,7 +332,7 @@ func connect( cfg *config.Config ) ( back backend , err error ) {
 		return
 	}
 
-	store , open_err := db.Open( cfg )
+	manager , open_err := instances.Open( cfg )
 	if open_err != nil {
 		// A refused schema or a failed migration has its own message, and
 		// advice about the socket would only send someone the wrong way.
@@ -274,11 +358,29 @@ func connect( cfg *config.Config ) ( back backend , err error ) {
 	// A database written before the owner marker existed gets one here too,
 	// so that the owner rules hold for commands run before the server's
 	// first boot on the new version.
-	if _ , err = models.EnsureOwner( store ); err != nil {
-		store.Close()
+	if _ , err = models.EnsureOwner( manager.Control() ); err != nil {
+		manager.Close()
 		return
 	}
-	back = &directBackend{ store: store , cfg: cfg }
+	store , release , err := control.Resolve( manager , scope )
+	if err != nil {
+		manager.Close()
+		return
+	}
+	back = &directBackend{ manager: manager , store: store , release: release , cfg: cfg , scope: scope }
+	return
+}
+
+// scopeNote says which account space a command is acting in.
+func scopeNote( scope string ) ( note string ) {
+	switch scope {
+	case "":
+		note = ", the only instance"
+	case instances.ControlScope:
+		note = ", the owner's own account (c)"
+	default:
+		note = ", instance " + scope
+	}
 	return
 }
 
@@ -286,10 +388,11 @@ func connect( cfg *config.Config ) ( back backend , err error ) {
 type controlBackend struct {
 	client *control.Client
 	path   string
+	scope  string
 }
 
 func ( b *controlBackend ) Route() ( description string ) {
-	description = fmt.Sprintf( "running server via %s" , b.path )
+	description = fmt.Sprintf( "running server via %s%s" , b.path , scopeNote( b.scope ) )
 	return
 }
 
@@ -303,13 +406,13 @@ func ( b *controlBackend ) ListUsers() ( users []control.UserResponse , err erro
 	return
 }
 
-func ( b *controlBackend ) CreateUser( display_name string , role string ) ( user control.UserResponse , err error ) {
-	user , err = b.client.CreateUser( display_name , role )
+func ( b *controlBackend ) CreateUser( display_name string , role string , link models.LoginLinkRequest ) ( user control.UserResponse , err error ) {
+	user , err = b.client.CreateUser( display_name , role , link )
 	return
 }
 
-func ( b *controlBackend ) ReissueLogin( user_id uint64 ) ( user control.UserResponse , err error ) {
-	user , err = b.client.ReissueLogin( user_id )
+func ( b *controlBackend ) ReissueLogin( user_id uint64 , link models.LoginLinkRequest ) ( user control.UserResponse , err error ) {
+	user , err = b.client.ReissueLogin( user_id , link )
 	return
 }
 
@@ -334,6 +437,7 @@ func ( b *controlBackend ) DeleteUser( user_id uint64 ) ( removed models.Revoked
 }
 
 func ( b *controlBackend ) TransferOwner( user_id uint64 ) ( user control.UserResponse , err error ) {
+	// The owner lives in control.db whatever the scope this run was given.
 	user , err = b.client.TransferOwner( user_id )
 	return
 }
@@ -353,6 +457,11 @@ func ( b *controlBackend ) CreateAPIKey( user_id uint64 , name string , role str
 	return
 }
 
+func ( b *controlBackend ) PortalConnect( name string , days int ) ( key control.APIKeyResponse , err error ) {
+	key , err = b.client.PortalConnect( name , days )
+	return
+}
+
 func ( b *controlBackend ) RevokeAPIKey( key_id string ) ( key control.APIKeyResponse , err error ) {
 	key , err = b.client.RevokeAPIKey( key_id )
 	return
@@ -365,6 +474,11 @@ func ( b *controlBackend ) CreateInviteLink( user_id uint64 , label string , max
 
 func ( b *controlBackend ) Backup( options backup.Options ) ( result backup.Result , err error ) {
 	result , err = b.client.Backup( options )
+	return
+}
+
+func ( b *controlBackend ) ListInstances() ( list []instances.Instance , err error ) {
+	list , err = b.client.ListInstances()
 	return
 }
 
@@ -384,17 +498,21 @@ func ( b *controlBackend ) AnyAdminExists() ( result bool , err error ) {
 
 // directBackend opens the database itself, for when no server is running.
 type directBackend struct {
-	store *db.Store
-	cfg   *config.Config
+	manager *instances.Manager
+	store   *db.Store
+	release func()
+	cfg     *config.Config
+	scope   string
 }
 
 func ( b *directBackend ) Route() ( description string ) {
-	description = fmt.Sprintf( "database directly at %s" , b.cfg.DatabasePath )
+	description = fmt.Sprintf( "database directly in %s%s" , b.cfg.AppDir , scopeNote( b.scope ) )
 	return
 }
 
 func ( b *directBackend ) Close() ( err error ) {
-	err = b.store.Close()
+	b.release()
+	err = b.manager.Close()
 	return
 }
 
@@ -433,24 +551,30 @@ func ( b *directBackend ) ListUsers() ( users []control.UserResponse , err error
 	return
 }
 
-func ( b *directBackend ) CreateUser( display_name string , role string ) ( user control.UserResponse , err error ) {
+func ( b *directBackend ) CreateUser( display_name string , role string , link models.LoginLinkRequest ) ( user control.UserResponse , err error ) {
+	options , err := models.ResolveLoginLink( link , b.cfg.LoginTokenTTL , b.cfg.MultiUseLoginTokenTTL )
+	if err != nil { return }
 	created , err := models.CreateUser( b.store , display_name , role )
 	if err != nil { return }
-	credential , err := models.IssueLoginToken( b.store , created.ID , b.cfg.LoginTokenTTL )
+	credential , info , err := models.IssueLoginLink( b.store , created.ID , options )
 	if err != nil { return }
 	user , err = b.response( created.ID , credential )
+	user.LoginLink = &info
 	return
 }
 
-func ( b *directBackend ) ReissueLogin( user_id uint64 ) ( user control.UserResponse , err error ) {
+func ( b *directBackend ) ReissueLogin( user_id uint64 , link models.LoginLinkRequest ) ( user control.UserResponse , err error ) {
+	options , err := models.ResolveLoginLink( link , b.cfg.LoginTokenTTL , b.cfg.MultiUseLoginTokenTTL )
+	if err != nil { return }
 	found , err := models.GetUser( b.store , user_id )
 	if err != nil {
 		err = fmt.Errorf( "no user with id %d" , user_id )
 		return
 	}
-	credential , err := models.IssueLoginToken( b.store , found.ID , b.cfg.LoginTokenTTL )
+	credential , info , err := models.IssueLoginLink( b.store , found.ID , options )
 	if err != nil { return }
 	user , err = b.response( found.ID , credential )
+	user.LoginLink = &info
 	return
 }
 
@@ -460,7 +584,7 @@ func ( b *directBackend ) SetDisabled( user_id uint64 , disabled bool ) ( user c
 		err = fmt.Errorf( "no user with id %d" , user_id )
 		return
 	}
-	// Disabling deletes the account's sessions and unused login links in the
+	// Disabling deletes the account's sessions and live login links in the
 	// same transaction -- see models.SetUserDisabled.
 	if err = models.SetUserDisabled( b.store , found.ID , disabled ); err != nil { return }
 	user , err = b.response( found.ID , "" )
@@ -497,12 +621,17 @@ func ( b *directBackend ) DeleteUser( user_id uint64 ) ( removed models.Revoked 
 }
 
 func ( b *directBackend ) TransferOwner( user_id uint64 ) ( user control.UserResponse , err error ) {
-	err = models.TransferOwner( b.store , user_id )
+	control_store := b.manager.Control()
+	err = models.TransferOwner( control_store , user_id )
 	if errors.Is( err , db.ErrNotFound ) {
 		err = fmt.Errorf( "no user with id %d" , user_id )
 	}
 	if err != nil { return }
-	user , err = b.response( user_id , "" )
+	found , err := models.GetUser( control_store , user_id )
+	if err != nil { return }
+	owner_id , err := models.OwnerID( control_store )
+	if err != nil { return }
+	user = fromModel( found , owner_id , "" )
 	return
 }
 
@@ -554,6 +683,21 @@ func ( b *directBackend ) ListAPIKeys( user_id uint64 ) ( keys []control.APIKeyR
 	for _ , key := range stored {
 		keys = append( keys , fromKeyModel( key , names[ key.UserID ] , "" ) )
 	}
+	return
+}
+
+func ( b *directBackend ) PortalConnect( name string , days int ) ( key control.APIKeyResponse , err error ) {
+	if b.cfg.APIKeysEnabled == false {
+		err = fmt.Errorf( "api keys are disabled on this server (auth.api_keys: false)" )
+		return
+	}
+	if b.cfg.PortalEnabled == false {
+		err = fmt.Errorf( "ProjectPortal is switched off on this server (auth.portal: false)" )
+		return
+	}
+	credential , created , user , err := models.ConnectPortal( b.store , 0 , name , time.Duration( days ) * 24 * time.Hour )
+	if err != nil { return }
+	key = fromKeyModel( created , user.DisplayName , credential )
 	return
 }
 
@@ -622,13 +766,18 @@ func ( b *directBackend ) CreateInviteLink( user_id uint64 , label string , max_
 	return
 }
 
+func ( b *directBackend ) ListInstances() ( list []instances.Instance , err error ) {
+	list = b.manager.List()
+	return
+}
+
 func ( b *directBackend ) AnyAdminExists() ( result bool , err error ) {
 	result , err = models.AnyAdminExists( b.store )
 	return
 }
 
 func ( b *directBackend ) Backup( options backup.Options ) ( result backup.Result , err error ) {
-	result , err = backup.Create( b.store , b.cfg , options )
+	result , err = backup.Create( b.manager , b.cfg , options )
 	return
 }
 
@@ -650,17 +799,19 @@ func commandBootstrapAdmin( back backend , cfg *config.Config , arguments []stri
 		return
 	}
 
-	user , err := back.CreateUser( *name , models.RoleAdmin )
+	user , err := back.CreateUser( *name , models.RoleAdmin , models.LoginLinkRequest{} )
 	if err != nil { return }
 
-	bootstrap.PrintLoginLink( cfg , fmt.Sprintf( "admin #%d %q" , user.ID , user.DisplayName ) , user.Credential )
+	bootstrap.PrintLoginLink( cfg , fmt.Sprintf( "admin #%d %q" , user.ID , user.DisplayName ) , user.Credential , user.LoginLink )
 	return
 }
 
 func commandCreateLogin( back backend , cfg *config.Config , arguments []string ) ( err error ) {
 	set := flag.NewFlagSet( "create-login" , flag.ExitOnError )
 	name := set.String( "name" , "" , "display name" )
-	role := set.String( "role" , models.RoleUser , "admin or user" )
+	role := set.String( "role" , models.RoleUser , "admin, user or viewer" )
+	uses := set.String( "uses" , "" , "how many sign-ins the link allows: a number (1-1000) or unlimited (default once)" )
+	expires := set.String( "expires" , "" , "how long the link lasts: 30m, 12h, 7d, or never (default from config)" )
 	set.Parse( arguments )
 
 	if models.ValidDisplayName( *name ) == false {
@@ -668,26 +819,32 @@ func commandCreateLogin( back backend , cfg *config.Config , arguments []string 
 		return
 	}
 	if models.ValidRole( *role ) == false {
-		err = fmt.Errorf( "-role must be admin or user" )
+		err = fmt.Errorf( "-role must be admin, user or viewer" )
 		return
 	}
-
-	user , err := back.CreateUser( *name , *role )
+	link , err := models.ParseLoginLinkFlags( *uses , *expires )
 	if err != nil { return }
 
-	bootstrap.PrintLoginLink( cfg , fmt.Sprintf( "%s #%d %q" , user.Role , user.ID , user.DisplayName ) , user.Credential )
+	user , err := back.CreateUser( *name , *role , link )
+	if err != nil { return }
+
+	bootstrap.PrintLoginLink( cfg , fmt.Sprintf( "%s #%d %q" , user.Role , user.ID , user.DisplayName ) , user.Credential , user.LoginLink )
 	return
 }
 
 func commandReissueLogin( back backend , cfg *config.Config , arguments []string ) ( err error ) {
 	set := flag.NewFlagSet( "reissue-login" , flag.ExitOnError )
 	user_id := set.Uint64( "user-id" , 0 , "id of an existing user" )
+	uses := set.String( "uses" , "" , "how many sign-ins the link allows: a number (1-1000) or unlimited (default once)" )
+	expires := set.String( "expires" , "" , "how long the link lasts: 30m, 12h, 7d, or never (default from config)" )
 	set.Parse( arguments )
 
-	user , err := back.ReissueLogin( *user_id )
+	link , err := models.ParseLoginLinkFlags( *uses , *expires )
+	if err != nil { return }
+	user , err := back.ReissueLogin( *user_id , link )
 	if err != nil { return }
 
-	bootstrap.PrintLoginLink( cfg , fmt.Sprintf( "%s #%d %q" , user.Role , user.ID , user.DisplayName ) , user.Credential )
+	bootstrap.PrintLoginLink( cfg , fmt.Sprintf( "%s #%d %q" , user.Role , user.ID , user.DisplayName ) , user.Credential , user.LoginLink )
 	return
 }
 
@@ -800,8 +957,6 @@ func existsNote( path string ) ( note string ) {
 	return
 }
 
-// commandPaths answers "where did it put my data", which is otherwise a
-// question you can only settle by reading the source or the startup log.
 func commandLogs( cfg *config.Config , arguments []string ) ( err error ) {
 	set := flag.NewFlagSet( "logs" , flag.ExitOnError )
 	day := set.String( "day" , "" , "a UTC date, YYYY-MM-DD; without it, list the days" )
@@ -844,6 +999,8 @@ func commandLogs( cfg *config.Config , arguments []string ) ( err error ) {
 	return
 }
 
+// commandPaths answers "where did it put my data", which is otherwise a
+// question you can only settle by reading the source or the startup log.
 func commandPaths( cfg *config.Config ) ( err error ) {
 	fmt.Printf( "%-14s %s\n" , "config" , cfg.ConfigFile )
 	fmt.Printf( "%-14s %s  (the secret key: back it up with the database)\n" , "secret" , cfg.SecretFile )
@@ -861,7 +1018,7 @@ func commandPaths( cfg *config.Config ) ( err error ) {
 	// takes, so report it here rather than making someone infer it.
 	if cfg.ControlSocketEnabled == false {
 		fmt.Printf( "%-14s %s\n" , "control" , "disabled (server.control_socket: false)" )
-	} else if client , dial_err := control.Dial( cfg ); dial_err == nil {
+	} else if client , dial_err := control.Dial( cfg , "" ); dial_err == nil {
 		client.Close()
 		fmt.Printf( "%-14s %s  (server running)\n" , "control" , cfg.ControlSocketPath )
 	} else {
@@ -883,6 +1040,97 @@ func commandPaths( cfg *config.Config ) ( err error ) {
 		fmt.Println( "secret.key is NOT in the app dir. Back up config.yaml, secret.key and the app" )
 		fmt.Println( "dir together; app.db is unreadable without secret.key." )
 	}
+	return
+}
+
+func commandListInstances( back backend ) ( err error ) {
+	list , err := back.ListInstances()
+	if err != nil { return }
+	if len( list ) == 0 {
+		fmt.Println( "No instances yet." )
+		return
+	}
+	fmt.Printf( "%-14s %-30s %s\n" , "ID" , "NAME" , "STATUS" )
+	for _ , instance := range list {
+		fmt.Printf( "%-14s %-30s %s\n" , instance.IID , instance.Name , instance.Status )
+	}
+	return
+}
+
+// commandRestoreInstance puts one instance's export back (spec INST-38).
+// With the server running, the server does it and every other instance keeps
+// serving; with it stopped, the files are opened here.
+func commandRestoreInstance( cfg *config.Config , scope string , arguments []string ) ( err error ) {
+	set := flag.NewFlagSet( "restore-instance" , flag.ExitOnError )
+	from := set.String( "from" , "" , "the instance export (.tar.gz)" )
+	key_file := set.String( "key-file" , "" , "the secret.key the export was made with, if it is not the current one" )
+	yes := set.Bool( "yes" , false , "confirm: the instance's database and files are replaced" )
+	set.Parse( arguments )
+
+	if *from == "" {
+		err = fmt.Errorf( "-from is required" )
+		return
+	}
+	if *yes == false {
+		err = fmt.Errorf( "restore-instance replaces one instance's database and files; pass -yes to confirm" )
+		return
+	}
+	if scope == instances.ControlScope {
+		err = fmt.Errorf( "restore-instance restores an instance, not the owner's account: --instance names the instance the file holds" )
+		return
+	}
+	options := backup.InstanceRestoreOptions{ IID: scope }
+	// A running server reads the files, and its working directory is not
+	// this one, so the paths are settled here.
+	if options.From , err = filepath.Abs( *from ); err != nil { return }
+	if *key_file != "" {
+		if options.KeyFile , err = filepath.Abs( *key_file ); err != nil { return }
+	}
+
+	var result backup.InstanceRestoreResult
+	client , dial_err := control.Dial( cfg , instances.ControlScope )
+	switch {
+	case dial_err == nil:
+		defer client.Close()
+		fmt.Fprintf( os.Stderr , "[manage] running server via %s\n" , cfg.ControlSocketPath )
+		result , err = client.RestoreInstance( options )
+	case errors.Is( dial_err , control.ErrNoServer ):
+		manager , open_err := instances.Open( cfg )
+		if open_err != nil {
+			err = open_err
+			return
+		}
+		defer manager.Close()
+		fmt.Fprintf( os.Stderr , "[manage] opened %s directly\n" , instances.ControlPath( cfg.AppDir ) )
+		result , err = backup.RestoreInstance( manager , cfg , options )
+	default:
+		err = fmt.Errorf( "control socket error: %w" , dial_err )
+	}
+	if err != nil { return }
+
+	fmt.Printf( "Restored instance %s from the export made %s.\n" , result.Manifest.Instance , result.Manifest.CreatedAt.Format( time.RFC3339 ) )
+	if result.Rekeyed {
+		fmt.Println( "It was made under another key and has been moved onto the current one." )
+	}
+	fmt.Printf( "Its database and files from before: %s\n" , result.Saved )
+	fmt.Println( "Links, keys and sessions are as they were when the export was made: revoke any ended since." )
+	return
+}
+
+// commandMigrateInstances moves a server from before instances into one with
+// a single instance. It works on the files, so it runs with the server
+// stopped and before anything opens the database.
+func commandMigrateInstances( cfg *config.Config , arguments []string ) ( err error ) {
+	set := flag.NewFlagSet( "migrate-instances" , flag.ExitOnError )
+	dry_run := set.Bool( "dry-run" , false , "say what would be moved, and move nothing" )
+	set.Parse( arguments )
+
+	if client , dial_err := control.Dial( cfg , "" ); dial_err == nil {
+		client.Close()
+		err = fmt.Errorf( "the server is running (it answers on %s): stop it before migrating" , cfg.ControlSocketPath )
+		return
+	}
+	err = instances.MoveLegacy( cfg , *dry_run )
 	return
 }
 
@@ -968,7 +1216,7 @@ func commandCreateKey( back backend , cfg *config.Config , arguments []string ) 
 	set := flag.NewFlagSet( "create-key" , flag.ExitOnError )
 	user_id := set.Uint64( "user-id" , 0 , "id of the account the key belongs to" )
 	name := set.String( "name" , "" , "what this key is for, e.g. \"deploy bot\"" )
-	role := set.String( "role" , models.RoleUser , "admin or user (never more than the account has)" )
+	role := set.String( "role" , models.RoleUser , "admin, user or viewer (never more than the account has)" )
 	days := set.Int( "days" , -1 , "lifetime in days; 0 never expires; omit for the server default" )
 	set.Parse( arguments )
 
@@ -977,7 +1225,7 @@ func commandCreateKey( back backend , cfg *config.Config , arguments []string ) 
 		return
 	}
 	if models.ValidRole( *role ) == false {
-		err = fmt.Errorf( "-role must be admin or user" )
+		err = fmt.Errorf( "-role must be admin, user or viewer" )
 		return
 	}
 
@@ -995,6 +1243,26 @@ func commandCreateKey( back backend , cfg *config.Config , arguments []string ) 
 	bootstrap.PrintAPIKey( cfg ,
 		fmt.Sprintf( "%s-scoped %q for #%d %q" , key.Role , key.Name , key.UserID , key.DisplayName ) ,
 		key.Credential , expires )
+	return
+}
+
+// commandPortalConnect is the owner's Connect on the API keys screen, for a
+// headless install: ProjectPortal's service account (made when there is none
+// by that name) and one admin key for it that may make keys, shown once.
+func commandPortalConnect( back backend , cfg *config.Config , arguments []string ) ( err error ) {
+	set := flag.NewFlagSet( "portal-connect" , flag.ExitOnError )
+	name := set.String( "name" , models.DefaultPortalName , "the service account's name" )
+	days := set.Int( "days" , 365 , "the key's lifetime in days, 1-365" )
+	set.Parse( arguments )
+	if *days < 1 || *days > 365 {
+		err = fmt.Errorf( "-days must be 1-365" )
+		return
+	}
+	key , err := back.PortalConnect( *name , *days )
+	if err != nil { return }
+	bootstrap.PrintAPIKey( cfg ,
+		fmt.Sprintf( "ProjectPortal's admin key %q for #%d %q -- paste it into ProjectPortal: Catalog, this app, Admin key" , key.Name , key.UserID , key.DisplayName ) ,
+		key.Credential , formatKeyTime( key.ExpiresAt , "never" ) )
 	return
 }
 
@@ -1068,8 +1336,7 @@ func commandDeleteUser( back backend , arguments []string ) ( err error ) {
 
 	removed , err := back.DeleteUser( *user_id )
 	if err != nil { return }
-	fmt.Printf( "user #%d deleted, with %d sessions, %d login links and %d API keys\n" ,
-		*user_id , removed.Sessions , removed.LoginLinks , removed.APIKeys )
+	fmt.Printf( "user #%d deleted, with %d sessions, %d login links and %d API keys\n" , *user_id , removed.Sessions , removed.LoginLinks , removed.APIKeys )
 	return
 }
 
@@ -1087,10 +1354,15 @@ func commandTransferOwner( back backend , arguments []string ) ( err error ) {
 func commandSetDisabled( back backend , arguments []string ) ( err error ) {
 	set := flag.NewFlagSet( "set-disabled" , flag.ExitOnError )
 	user_id := set.Uint64( "user-id" , 0 , "id of an existing user" )
-	disabled := set.Bool( "disabled" , true , "true to disable, false to re-enable" )
+	enable := set.Bool( "enable" , false , "re-enable the account instead of disabling it" )
+	// The old spelling, kept so a script that passes it keeps working.
+	disabled := set.Bool( "disabled" , true , "deprecated: use -enable; false re-enables" )
 	set.Parse( arguments )
 
-	user , err := back.SetDisabled( *user_id , *disabled )
+	// -enable wins when both are given.
+	disable := *disabled
+	if *enable { disable = false }
+	user , err := back.SetDisabled( *user_id , disable )
 	if err != nil { return }
 	fmt.Printf( "user #%d (%s) disabled=%v\n" , user.ID , user.DisplayName , user.Disabled )
 	return
@@ -1119,8 +1391,10 @@ func commandRevokeAccess( back backend , arguments []string ) ( err error ) {
 
 	revoked , err := back.RevokeAccess( *user_id )
 	if err != nil { return }
-	fmt.Printf( "user #%d: ended %d sessions, deleted %d unused login links, removed %d passwords, revoked %d API keys\n" ,
-		*user_id , revoked.Sessions , revoked.LoginLinks , revoked.Passwords , revoked.APIKeys )
+	report := fmt.Sprintf( "user #%d: ended %d sessions, deleted %d live login links" , *user_id , revoked.Sessions , revoked.LoginLinks )
+	report += fmt.Sprintf( ", removed %d passwords" , revoked.Passwords )
+	report += fmt.Sprintf( ", revoked %d API keys" , revoked.APIKeys )
+	fmt.Println( report )
 	fmt.Printf( "To let them back in: reissue-login -user-id %d\n" , *user_id )
 	return
 }

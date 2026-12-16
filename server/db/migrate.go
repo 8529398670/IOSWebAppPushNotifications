@@ -32,7 +32,6 @@ import (
 
 	bolt "go.etcd.io/bbolt"
 
-	config "ipb/server/config"
 	encryption "ipb/server/encryption"
 )
 
@@ -84,7 +83,7 @@ func writeSchemaVersion( tx *bolt.Tx , version int ) ( err error ) {
 
 // migrate brings an open database up to date. fresh means the file did not
 // exist before this start.
-func ( store *Store ) migrate( cfg *config.Config , fresh bool , steps []Migration ) ( err error ) {
+func ( store *Store ) migrate( fresh bool , steps []Migration ) ( err error ) {
 	version , err := store.SchemaVersion()
 	if err != nil { return }
 	latest := len( steps )
@@ -101,7 +100,7 @@ func ( store *Store ) migrate( cfg *config.Config , fresh bool , steps []Migrati
 	}
 	if version == latest { return }
 
-	kept := fmt.Sprintf( "%s.before-migration-v%d-%s" , cfg.DatabasePath , version , time.Now().UTC().Format( "20060102-150405" ) )
+	kept := fmt.Sprintf( "%s.before-migration-v%d-%s" , store.path , version , time.Now().UTC().Format( "20060102-150405" ) )
 	if err = store.Snapshot( kept ); err != nil {
 		err = fmt.Errorf( "could not copy the database before migrating it: %w" , err )
 		return
@@ -140,7 +139,7 @@ func ( tx *Tx ) EachRecord( bucket string , visit func( key []byte , record map[
 	target := tx.tx.Bucket( []byte( bucket ) )
 	updates := map[string][]byte{}
 	err = target.ForEach( func( key []byte , value []byte ) ( record_err error ) {
-		plain , record_err := tx.store.open( value )
+		plain , record_err := tx.store.open( bucket , key , value )
 		if record_err != nil { return }
 		record := map[string]any{}
 		decoder := json.NewDecoder( bytes.NewReader( plain ) )
@@ -148,7 +147,7 @@ func ( tx *Tx ) EachRecord( bucket string , visit func( key []byte , record map[
 		if record_err = decoder.Decode( &record ); record_err != nil { return }
 		changed , record_err := visit( append( []byte( nil ) , key... ) , record )
 		if record_err != nil || changed == false { return }
-		encoded , record_err := tx.store.encode( record )
+		encoded , record_err := tx.store.encode( bucket , key , record )
 		if record_err != nil { return }
 		updates[ string( key ) ] = encoded
 		return

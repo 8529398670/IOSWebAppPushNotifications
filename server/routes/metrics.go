@@ -5,6 +5,7 @@ import (
 
 	fiber "github.com/gofiber/fiber/v3"
 
+	apidoc "ipb/server/apidoc"
 	metrics "ipb/server/metrics"
 )
 
@@ -20,11 +21,16 @@ func ( handlers *Handlers ) RequireMetrics( c fiber.Ctx ) ( err error ) {
 	return
 }
 
-// GetMetrics is what a Prometheus scrape reads. See server/metrics.
-func ( handlers *Handlers ) GetMetrics( c fiber.Ctx ) ( err error ) {
+// getMetrics is what a Prometheus scrape reads. See server/metrics.
+//
+// @route("GET /metrics", summary="Prometheus metrics",
+//     tag="Monitoring", access=KEY_ONLY, role=ADMIN, feature="metrics", reply_type="text/plain",
+//     mcp_http="Scraped by Prometheus over HTTP.",
+// )
+func ( handlers *Handlers ) getMetrics( c fiber.Ctx , in *apidoc.None ) ( err error ) {
 	extra := metrics.Extra{}
 	if handlers.Logs.Enabled() {
-		extra.LogsDropped = handlers.Logs.Dropped()
+		extra.LogsDropped = handlers.Logs.DroppedAll()
 	}
 	if handlers.Jobs != nil {
 		for _ , job := range handlers.Jobs.Status() {

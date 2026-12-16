@@ -112,13 +112,13 @@ func ( file *File ) chunkBound( index int ) ( bound []byte ) {
 	return
 }
 
-func uploadPath( cfg *config.Config , file_id string ) ( path string ) {
-	path = filepath.Join( cfg.Files.UploadsDir , file_id )
+func uploadPath( store *db.Store , file_id string ) ( path string ) {
+	path = filepath.Join( store.UploadsDir() , file_id )
 	return
 }
 
-func finishedPath( cfg *config.Config , file_id string ) ( path string ) {
-	path = filepath.Join( cfg.Files.Dir , file_id )
+func finishedPath( store *db.Store , file_id string ) ( path string ) {
+	path = filepath.Join( store.FilesDir() , file_id )
 	return
 }
 
@@ -174,7 +174,7 @@ func CreateFile( store *db.Store , cfg *config.Config , user_id uint64 , name st
 		err = ErrFileTooLarge
 		return
 	}
-	key , err := encryption.ChaChaEncryptString( cfg.SecretKey , encryption.GenerateKeyHex() )
+	key , err := encryption.ChaChaEncryptString( encryption.SubKey( store.Root() , encryption.PurposeFiles ) , encryption.GenerateKeyHex() )
 	if err != nil { return }
 	now := time.Now().UTC()
 	made := &File{
@@ -235,15 +235,15 @@ func WriteFileChunk( store *db.Store , cfg *config.Config , file *File , index i
 		err = ErrFileChunkSize
 		return
 	}
-	file_key , err := encryption.ChaChaDecryptBase64String( cfg.SecretKey , file.Key )
+	file_key , err := encryption.ChaChaDecryptBase64String( encryption.SubKey( store.Root() , encryption.PurposeFiles ) , file.Key )
 	if err != nil { return }
 	sealed , err := encryption.ChaChaEncryptBound( file_key , plain , file.chunkBound( index ) )
 	if err != nil { return }
 
-	if err = os.MkdirAll( cfg.Files.UploadsDir , 0o700 ); err != nil { return }
+	if err = os.MkdirAll( store.UploadsDir() , 0o700 ); err != nil { return }
 	flags := os.O_WRONLY
 	if index == 0 { flags |= os.O_CREATE }
-	target , err := os.OpenFile( uploadPath( cfg , file.ID ) , flags , 0o600 )
+	target , err := os.OpenFile( uploadPath( store , file.ID ) , flags , 0o600 )
 	if errors.Is( err , os.ErrNotExist ) { err = ErrFileMissing }
 	if err != nil { return }
 	defer target.Close()
@@ -278,11 +278,11 @@ func WriteFileChunk( store *db.Store , cfg *config.Config , file *File , index i
 func FinishFile( store *db.Store , cfg *config.Config , file *File ) ( finished *File , err error ) {
 	// Both, here rather than at startup: an empty file has written no piece,
 	// and a restore replaces storage/ with whatever the backup held.
-	for _ , directory := range []string{ cfg.Files.Dir , cfg.Files.UploadsDir } {
+	for _ , directory := range []string{ store.FilesDir() , store.UploadsDir() } {
 		if err = os.MkdirAll( directory , 0o700 ); err != nil { return }
 	}
-	source := uploadPath( cfg , file.ID )
-	target := finishedPath( cfg , file.ID )
+	source := uploadPath( store , file.ID )
+	target := finishedPath( store , file.ID )
 	if file.Chunks == 0 {
 		if err = os.WriteFile( source , nil , 0o600 ); err != nil { return }
 	}
@@ -365,7 +365,9 @@ func RestoreFile( store *db.Store , cfg *config.Config , file_id string , actor_
 	err = store.Write( func( tx *db.Tx ) ( write_err error ) {
 		stored := &File{}
 		if write_err = tx.Get( db.BucketFiles , []byte( file_id ) , stored ); write_err != nil { return }
-		if write_err = stored.unmarkDeleted( actor_id , actor_is_admin ); write_err != nil { return }
+		owner_id , write_err := ownerIDTx( tx )
+		if write_err != nil { return }
+		if write_err = stored.unmarkDeleted( actor_id , actor_is_admin , owner_id ); write_err != nil { return }
 		used , write_err := usedBytes( tx , stored.UserID )
 		if write_err != nil { return }
 		if used + stored.Size > cfg.Files.QuotaBytesPerUser {
@@ -397,10 +399,10 @@ type FileReader struct {
 
 // OpenFile starts reading a finished file. ErrFileMissing means the bytes are
 // gone, or are not the size the record says.
-func OpenFile( cfg *config.Config , file *File ) ( reader *FileReader , err error ) {
-	key , err := encryption.ChaChaDecryptBase64String( cfg.SecretKey , file.Key )
+func OpenFile( store *db.Store , file *File ) ( reader *FileReader , err error ) {
+	key , err := encryption.ChaChaDecryptBase64String( encryption.SubKey( store.Root() , encryption.PurposeFiles ) , file.Key )
 	if err != nil { return }
-	source , err := os.Open( finishedPath( cfg , file.ID ) )
+	source , err := os.Open( finishedPath( store , file.ID ) )
 	if errors.Is( err , os.ErrNotExist ) { err = ErrFileMissing }
 	if err != nil { return }
 	info , err := source.Stat()
@@ -461,15 +463,15 @@ func SweepFiles( store *db.Store , cfg *config.Config ) ( removed int , strays i
 	}
 	failures := []error{ users_err , err }
 	for _ , file_id := range doomed {
-		failures = append( failures , removeFileData( cfg , file_id ) )
+		failures = append( failures , removeFileData( store , file_id ) )
 	}
 	strays , stray_err := removeStrays( store , cfg )
 	err = errors.Join( append( failures , stray_err )... )
 	return
 }
 
-func removeFileData( cfg *config.Config , file_id string ) ( err error ) {
-	for _ , path := range []string{ uploadPath( cfg , file_id ) , finishedPath( cfg , file_id ) } {
+func removeFileData( store *db.Store , file_id string ) ( err error ) {
+	for _ , path := range []string{ uploadPath( store , file_id ) , finishedPath( store , file_id ) } {
 		if remove_err := os.Remove( path ); remove_err != nil && errors.Is( remove_err , os.ErrNotExist ) == false {
 			err = errors.Join( err , remove_err )
 		}
@@ -483,7 +485,7 @@ func removeStrays( store *db.Store , cfg *config.Config ) ( removed int , err er
 	type candidate struct { path , name string }
 	candidates := []candidate{}
 	old := time.Now().Add( -fileStrayAge )
-	for _ , directory := range []string{ cfg.Files.UploadsDir , cfg.Files.Dir } {
+	for _ , directory := range []string{ store.UploadsDir() , store.FilesDir() } {
 		entries , read_err := os.ReadDir( directory )
 		if errors.Is( read_err , os.ErrNotExist ) { continue }
 		if read_err != nil {

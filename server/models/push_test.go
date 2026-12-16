@@ -9,15 +9,13 @@ import (
 	encryption "ipb/server/encryption"
 )
 
-const pushTestKey = "0000000000000000000000000000000000000000000000000000000000000000"
-
 func TestVAPIDKeysAreGeneratedOnce( t *testing.T ) {
 	store := testStore( t )
-	public_key , private_key , err := LoadVAPIDKeys( store , pushTestKey )
+	public_key , private_key , err := LoadVAPIDKeys( store )
 	if err != nil { t.Fatal( err ) }
 	if public_key == "" || private_key == "" { t.Fatal( "empty key" ) }
 
-	again_public , again_private , err := LoadVAPIDKeys( store , pushTestKey )
+	again_public , again_private , err := LoadVAPIDKeys( store )
 	if err != nil { t.Fatal( err ) }
 	if again_public != public_key || again_private != private_key {
 		t.Fatal( "a second load made a new pair, which would end every subscription" )
@@ -30,26 +28,29 @@ func TestVAPIDKeysAreGeneratedOnce( t *testing.T ) {
 	}
 }
 
-// Without its entry in rekeyFields, rotating secret.key would strand the
-// private key, and every phone would have to subscribe again.
-func TestVAPIDKeySurvivesRotation( t *testing.T ) {
+// Without its entry in rekeyFields, rotating secret.key or moving an older
+// database into an instance would strand the private key, and every phone would
+// have to subscribe again.
+func TestVAPIDKeySurvivesANewKey( t *testing.T ) {
 	old_key := encryption.GenerateKeyHex()
-	new_key := encryption.GenerateKeyHex()
-	sealed , err := encryption.ChaChaEncryptString( old_key , "the private half" )
-	if err != nil { t.Fatal( err ) }
-	plain := []byte( `{"public_key":"p","private_key":"` + sealed + `"}` )
+	for name , seal_key := range map[string]string{
+		"rotated":               encryption.SubKey( old_key , encryption.PurposePush ),
+		"from before instances": old_key,
+	} {
+		sealed , err := encryption.ChaChaEncryptString( seal_key , "the private half" )
+		if err != nil { t.Fatal( err ) }
+		plain := []byte( `{"public_key":"p","private_key":"` + sealed + `"}` )
 
-	rewritten , err := RekeyRecord( old_key , new_key )( db.BucketPushKeys , plain )
-	if err != nil { t.Fatal( err ) }
-	if string( rewritten ) == string( plain ) { t.Fatal( "the record was not rewritten" ) }
-
-	stored := &VAPIDKeys{}
-	if err = json.Unmarshal( rewritten , stored ); err != nil { t.Fatal( err ) }
-	store := testStore( t )
-	if err = store.Put( db.BucketPushKeys , vapidKeysID , stored ); err != nil { t.Fatal( err ) }
-	_ , private_key , err := LoadVAPIDKeys( store , new_key )
-	if err != nil { t.Fatal( err ) }
-	if private_key != "the private half" { t.Fatalf( "got %q" , private_key ) }
+		store := testStore( t )
+		rewritten , err := RekeyRecord( old_key , store.Root() )( db.BucketPushKeys , plain )
+		if err != nil { t.Fatalf( "%s: %v" , name , err ) }
+		stored := &VAPIDKeys{}
+		if err = json.Unmarshal( rewritten , stored ); err != nil { t.Fatal( err ) }
+		if err = store.Put( db.BucketPushKeys , vapidKeysID , stored ); err != nil { t.Fatal( err ) }
+		_ , private_key , err := LoadVAPIDKeys( store )
+		if err != nil { t.Fatalf( "%s: %v" , name , err ) }
+		if private_key != "the private half" { t.Fatalf( "%s: got %q" , name , private_key ) }
+	}
 }
 
 func TestInstallLinksDoNotCancelEachOther( t *testing.T ) {

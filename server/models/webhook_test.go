@@ -20,9 +20,9 @@ func TestAWebhookSecretSurvivesARekey( t *testing.T ) {
 	if err != nil { t.Fatal( err ) }
 	var hook Webhook
 	if err = json.Unmarshal( rewritten , &hook ); err != nil { t.Fatal( err ) }
-	secret , err := OpenWebhookSecret( &hook , new_key )
+	secret , err := openWebhookSecretWith( new_key , &hook )
 	if err != nil || secret != "whsec_x" { t.Fatalf( "%q %v" , secret , err ) }
-	if _ , err = OpenWebhookSecret( &hook , old_key ); err == nil { t.Fatal( "the old key still opens it" ) }
+	if _ , err = openWebhookSecretWith( old_key , &hook ); err == nil { t.Fatal( "the old key still opens it" ) }
 }
 
 func TestValidWebhook( t *testing.T ) {
@@ -33,6 +33,15 @@ func TestValidWebhook( t *testing.T ) {
 	if ValidWebhook( "x" , "https://a.example" , nil ) { t.Fatal( "no events" ) }
 	if ValidWebhook( "x" , "https://a.example" , []string{ "made.up" } ) { t.Fatal( "unknown event" ) }
 	if ValidWebhook( "x" , "https://a.example" , []string{ EventWebhookTest } ) { t.Fatal( "the test event is not a subscription" ) }
+}
+
+// The limits count characters, as Python's len() does, not bytes.
+func TestWebhookLimitsCountCharacters( t *testing.T ) {
+	events := []string{ EventUserCreated }
+	if ValidWebhook( strings.Repeat( "é" , 80 ) , "https://a.example" , events ) == false { t.Error( "80 two-byte characters is a name of 80" ) }
+	if ValidWebhook( strings.Repeat( "é" , 81 ) , "https://a.example" , events ) { t.Error( "81 characters is too long" ) }
+	if ValidWebhook( "x" , "https://a.example/" + strings.Repeat( "é" , 2000 - len( "https://a.example/" ) ) , events ) == false { t.Error( "2000 characters is a url of 2000" ) }
+	if ValidWebhook( "x" , "https://a.example/" + strings.Repeat( "é" , 2001 - len( "https://a.example/" ) ) , events ) { t.Error( "2001 characters is too long" ) }
 }
 
 func TestPurgeWebhooksKeepsWhatIsRecent( t *testing.T ) {

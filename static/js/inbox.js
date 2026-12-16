@@ -7,7 +7,8 @@ const Inbox = {
   loaded: false,
 
   async init() {
-    Dom.get( "inbox-read-all" ).addEventListener( "click" , () => this.readAll() );
+    Dom.show( Dom.get( "inbox-panel" ) , true );
+    Dom.onPress( Dom.get( "inbox-read-all" ) , () => this.readAll() );
     Dom.get( "inbox-filter" ).addEventListener( "change" , async ( event ) => {
       this.filter = event.target.value;
       await this.refresh();
@@ -16,7 +17,6 @@ const Inbox = {
       if ( document.visibilityState === "visible" ) this.refresh();
     } );
     await this.loadApps();
-    await this.refresh();
     this.listen();
   },
 
@@ -35,11 +35,15 @@ const Inbox = {
   },
 
   // Tells this page about a new message while it is open. The first frame of a
-  // stream is always "changed", so what has already loaded is the baseline, and
-  // only a message newer than that makes a sound.
+  // stream is always "changed", and it is what loads the inbox the first time:
+  // that is the baseline, and only a message newer than it makes a sound. A
+  // refused stream (too many requests) loads the inbox without one.
   listen() {
     const source = new EventSource( "/api/inbox/stream" );
     source.addEventListener( "changed" , () => this.refresh() );
+    source.addEventListener( "error" , () => {
+      if ( !this.loaded ) this.refresh();
+    } );
   },
 
   fetchPage( offset ) {
@@ -54,11 +58,12 @@ const Inbox = {
   },
 
   noticeNew( items ) {
+    const before = this.loaded;
+    this.loaded = true;
     if ( items.length === 0 ) return;
     const top = items[ 0 ];
-    const isNew = this.loaded && top.id > ( this.newest || "" );
+    const isNew = before && top.id > ( this.newest || "" );
     if ( !this.newest || top.id > this.newest ) this.newest = top.id;
-    this.loaded = true;
     const app = this.apps[ top.app_id ];
     if ( isNew && !top.read && top.priority !== -1 && app && app.has_sound && !app.muted ) {
       Sounds.play( app.id , app.media_version ).catch( () => {} );
@@ -89,7 +94,7 @@ const Inbox = {
 
   row( item ) {
     const lines = [
-      Dom.el( "div" , { class: "d-flex justify-content-between gap-2" , children: [
+      Dom.el( "div" , { class: "d-flex flex-wrap justify-content-between column-gap-2" , children: [
         Dom.el( "span" , { class: "small fw-semibold" , text: item.app_name } ),
         Dom.el( "span" , { class: "small text-body-secondary text-nowrap" , text: Dom.ago( new Date( item.created_at ) ) } ),
       ] } ),
@@ -106,11 +111,12 @@ const Inbox = {
     }
     const remove = Dom.el( "button" , {
       class: "btn-close btn-sm flex-shrink-0",
-      attrs: { type: "button" , "aria-label": I18n.get( "inbox.delete_label" ) },
-      on: { click: ( event ) => { event.stopPropagation(); this.remove( item ); } },
+      attrs: { type: "button" , "aria-label": I18n.get( "inbox.delete_label" ) , "data-write": "" },
+      on: { click: ( event ) => { event.stopPropagation(); return this.remove( item ); } },
     } );
     return Dom.el( "tr" , {
       class: item.read ? "inbox-item" : "inbox-item inbox-unread",
+      attrs: { "data-key": item.id },
       on: { click: () => this.read( item ) },
       children: [ Dom.el( "td" , { children: [ Dom.el( "div" , { class: "d-flex gap-3" , children: [
         this.iconFor( item ),
@@ -122,7 +128,7 @@ const Inbox = {
 
   // Reading a priority 2 message is also what stops it repeating.
   async read( item ) {
-    if ( item.read ) return;
+    if ( item.read || document.documentElement.hasAttribute( "data-view-only" ) ) return;
     try {
       await Api.post( "/api/inbox/" + item.id + "/read" );
       await this.refresh();

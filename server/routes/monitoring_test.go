@@ -45,11 +45,12 @@ func newMonitored( t *testing.T , logging bool ) ( fixture *monitored ) {
 	handlers.Logs = logger
 	handlers.Metrics = metrics.New()
 
-	app := fiber.New( fiber.Config{ ErrorHandler: middleware.NewErrorHandler( nil ) } )
+	app := fiber.New( fiber.Config{ ErrorHandler: middleware.NewErrorHandler( nil , nil ) } )
 	app.Use( middleware.RequestID() )
 	app.Use( middleware.Metrics( handlers.Metrics ) )
 	app.Use( middleware.Recover( settings ) )
 	app.Use( middleware.RequestLog( logger ) )
+	app.Use( checkReplies( t ) )
 	app.Get( "/fail" , func( c fiber.Ctx ) ( err error ) {
 		err = serverError( c , errors.New( "the disk is on fire" ) )
 		return
@@ -59,11 +60,11 @@ func newMonitored( t *testing.T , logging bool ) ( fixture *monitored ) {
 	} )
 	handlers.Register( app )
 
-	admin_key , _ , err := models.IssueAPIKey( base.store , base.owner.ID , "scraper" , models.RoleAdmin , time.Hour )
-	if err != nil { t.Fatal( err ) }
-	user_key , _ , err := models.IssueAPIKey( base.store , base.alice.ID , "script" , models.RoleUser , time.Hour )
-	if err != nil { t.Fatal( err ) }
-	fixture = &monitored{ authFixture: base , app: app , logDir: dir , logger: logger , adminKey: admin_key , userKey: user_key }
+	fixture = &monitored{ authFixture: base , app: app }
+	fixture.logDir , fixture.logger = dir , logger
+	var err error
+	if fixture.adminKey , _ , err = models.IssueAPIKey( base.store , base.owner.ID , "scraper" , models.RoleAdmin , time.Hour ); err != nil { t.Fatal( err ) }
+	if fixture.userKey , _ , err = models.IssueAPIKey( base.store , base.alice.ID , "script" , models.RoleUser , time.Hour ); err != nil { t.Fatal( err ) }
 	base.app = app
 	return
 }
@@ -156,7 +157,8 @@ func TestReadyAnswersOnlyYesOrNo( t *testing.T ) {
 
 func TestReadySaysNoOnABrokenDatabaseAndShrugsOffAPanic( t *testing.T ) {
 	fixture := newMonitored( t , false )
-	fixture.store.Close()
+	// Readiness reads control.db, which every sign-in passes through.
+	fixture.handlers.Instances.Control().Close()
 	if response , _ := fixture.get( t , "/api/ready" , nil ); response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf( "closed database: %d" , response.StatusCode )
 	}

@@ -1,10 +1,19 @@
 @echo off
-rem Print a one-time login link -- by default for user 1, the owner -- for
-rem whichever deployment of this checkout is actually live. The Windows twin
-rem of scripts/login.sh.
+rem Print a login link -- by default for user 1, the owner -- for whichever
+rem deployment of this checkout is actually live. It works once, for
+rem auth.login_token_ttl_seconds, unless --uses or --expires say otherwise.
+rem The Windows twin of scripts/login.sh.
 rem
 rem   scripts\login.bat               the owner (user 1)
 rem   scripts\login.bat 3             user 3
+rem   scripts\login.bat --new "Grace" a new account for Grace (a normal user)
+rem                                   and its link; add --admin or --viewer
+rem                                   for that role instead
+rem   scripts\login.bat --list        every account: id, name, role, status
+rem   scripts\login.bat 3 --uses 5    a link that works up to 5 times
+rem   scripts\login.bat --uses unlimited --expires 7d
+rem                                   any number of times, for 7 days
+rem                                   (--expires takes 30m, 12h, 7d or never)
 rem   scripts\login.bat --docker      the docker container, even if a local
 rem                                   server is running too
 rem   scripts\login.bat --local       this checkout's local server
@@ -23,28 +32,77 @@ rem it with scripts\run.bat stop), and the link comes from it once it answers.
 rem The local server and the container keep separate databases, so a link from
 rem one does nothing in the other. This says which one it used.
 setlocal
+rem Lines that print a URL turn delayed expansion on just for themselves and
+rem use !url!: that is expanded after cmd has parsed the line, so a & or | in
+rem the value is printed, not run. Validate already refuses those characters.
 cd /d "%~dp0.."
 
 
 set "USER_ID=1"
+set "USER_GIVEN=false"
+set "NEW_NAME="
+set "ROLE=user"
+set "LIST=false"
 set "MODE=auto"
 set "START=true"
 set "BACKGROUND=false"
+set "LINK_FLAGS="
 :args
 if "%~1"=="" goto args_done
 if /i "%~1"=="--docker" (set "MODE=docker" & shift & goto args)
 if /i "%~1"=="--local" (set "MODE=local" & shift & goto args)
 if /i "%~1"=="--no-start" (set "START=false" & shift & goto args)
 if /i "%~1"=="--background" (set "BACKGROUND=true" & shift & goto args)
+if /i "%~1"=="--list" (set "LIST=true" & shift & goto args)
+if /i "%~1"=="--admin" (set "ROLE=admin" & shift & goto args)
+if /i "%~1"=="--viewer" (set "ROLE=viewer" & shift & goto args)
+if /i "%~1"=="--new" goto new_name
+if /i "%~1"=="--uses" goto link_flag
+if /i "%~1"=="--expires" goto link_flag
 echo %~1| findstr /r "^[0-9][0-9]*$" >nul
 if errorlevel 1 (
-  echo ERROR: expected a numeric user id, --docker, --local, --no-start or --background; got "%~1".
+  echo ERROR: expected a numeric user id, --new, --admin, --viewer, --list, --uses, --expires, --docker, --local, --no-start or --background; got "%~1".
   exit /b 1
 )
 set "USER_ID=%~1"
+set "USER_GIVEN=true"
+shift
+goto args
+:new_name
+if "%~2"=="" (
+  echo ERROR: --new needs the person's name, e.g. --new "Grace".
+  exit /b 1
+)
+set "NEW_NAME=%~2"
+shift
+shift
+goto args
+:link_flag
+if "%~2"=="" (
+  echo ERROR: %~1 needs a value.
+  exit /b 1
+)
+set "LINK_FLAGS=%LINK_FLAGS% %~1 %~2"
+shift
 shift
 goto args
 :args_done
+
+rem What to ask the app's manage command for: a fresh link for an account that
+rem exists, a new account with its first link, or the list of accounts.
+if "%ROLE%"=="user" goto role_ok
+if defined NEW_NAME goto role_ok
+echo ERROR: --admin and --viewer go with --new "Name": an existing account keeps its role.
+exit /b 1
+:role_ok
+if not defined NEW_NAME goto name_ok
+if not "%USER_GIVEN%"=="true" goto name_ok
+echo ERROR: give a user id for an existing account, or --new "Name" for a new one, not both.
+exit /b 1
+:name_ok
+set "MANAGE_ARGS=reissue-login --user-id %USER_ID%%LINK_FLAGS%"
+if defined NEW_NAME set MANAGE_ARGS=create-login --name "%NEW_NAME%" --role %ROLE%%LINK_FLAGS%
+if "%LIST%"=="true" (set "MANAGE_ARGS=list-users" & set "START=false")
 
 set "BINARY=%CD%\ipb.exe"
 set "RUN_DIR=%CD%\.run"
@@ -103,23 +161,38 @@ echo ERROR: the %docker_container% container is not running.
 echo        Start it with docker/run.sh, or see why it stopped: docker logs %docker_container%
 exit /b 1
 :docker_up
-echo Docker container %docker_container%, served at %docker_url%
+setlocal EnableDelayedExpansion
+echo(Docker container !docker_container!, served at !docker_url!
+endlocal
 echo.
-docker exec %docker_container% /app/server manage reissue-login -user-id %USER_ID%
+docker exec %docker_container% /app/server manage %MANAGE_ARGS%
 if not errorlevel 1 exit /b 0
 echo.
-echo Accounts in the container: docker exec %docker_container% /app/server manage list-users
+echo Accounts in the container: scripts\login.bat --docker --list
 exit /b 1
 
 :local
 if not defined LOCAL_PID goto not_running
-echo Local server (pid %LOCAL_PID%), served at %url%
+setlocal EnableDelayedExpansion
+echo(Local server (pid !LOCAL_PID!), served at !url!
+endlocal
 echo   database %database%
 echo.
 call :issue_link
 exit /b %errorlevel%
 
 :not_running
+if not "%LIST%"=="true" goto not_listing
+if exist "%database%" goto list_offline
+echo ERROR: there is no database yet at %database%: start the server with scripts\run.bat.
+exit /b 1
+:list_offline
+echo No server is running for this checkout; reading its database.
+echo   database %database%
+echo.
+call :issue_link
+exit /b %errorlevel%
+:not_listing
 if "%START%"=="true" goto start_server
 if exist "%database%" goto offline
 echo ERROR: there is no database yet at %database%.
@@ -158,7 +231,9 @@ exit /b %errorlevel%
 :start_background
 if not "%secure_cookies%"=="true" goto cookies_ok
 if not "%url:~0,7%"=="http://" goto cookies_ok
-echo WARNING: server.secure_cookies is true but the URL is %url%.
+setlocal EnableDelayedExpansion
+echo(WARNING: server.secure_cookies is true but the URL is !url!.
+endlocal
 echo          The browser will drop the session cookie and this link will seem to do
 echo          nothing. Set it to false in %config_file%
 echo          for local use, or set server.public_url to the https:// address in front.
@@ -197,7 +272,9 @@ powershell -NoProfile -Command "Get-Content -Tail 20 -LiteralPath $env:LOG_FILE 
 exit /b 1
 
 :started
-echo Local server (pid %BACKGROUND_PID%), served at %url%
+setlocal EnableDelayedExpansion
+echo(Local server (pid !BACKGROUND_PID!), served at !url!
+endlocal
 echo   database %database%
 echo   log      %LOG_FILE%
 echo   stop it  scripts\run.bat stop
@@ -212,8 +289,8 @@ exit /b %errorlevel%
 
 rem ---------------------------------------------------------------------------
 :issue_link
-"%BUILT%" manage reissue-login -user-id %USER_ID%
+"%BUILT%" manage %MANAGE_ARGS%
 if not errorlevel 1 exit /b 0
 echo.
-echo Accounts in this database: scripts\run.bat manage list-users
+echo Accounts in this database: scripts\login.bat --list
 exit /b 1

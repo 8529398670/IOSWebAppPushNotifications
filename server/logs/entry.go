@@ -21,10 +21,8 @@
 package logs
 
 import (
-	url "net/url"
 	strings "strings"
 	time "time"
-	utf8 "unicode/utf8"
 )
 
 // Kinds. The Logs screen has a filter button for each.
@@ -62,6 +60,10 @@ type Entry struct {
 	// Detail is what an auth or admin entry is about: the account, key or
 	// link it touched. Ids and names only, never a credential.
 	Detail map[string]any `json:"detail,omitempty"`
+	// Scope is the instance the entry belongs to, which picks its log
+	// (Logger.Log). Written only in the control log, for an instance that
+	// has no log of its own any more.
+	Scope string `json:"scope,omitempty"`
 }
 
 // Actor is who an entry belongs to. Method is "session", "api_key" or "anon".
@@ -72,6 +74,21 @@ type Actor struct {
 	Method string `json:"method"`
 	// KeyID is the public half of an API key, never the secret.
 	KeyID string `json:"key_id,omitempty"`
+	// KeyName is that key's name, so the Logs screen can say which key.
+	KeyName string `json:"key_name,omitempty"`
+}
+
+// Fields are who acted, as an admin entry's detail and a webhook's actor
+// carry it (portal contract v3): actor_user_id, actor_name, and for a key,
+// actor_key_id and actor_key_name. Nil for nobody.
+func ( actor *Actor ) Fields() ( fields map[string]any ) {
+	if actor == nil || actor.UserID == 0 { return }
+	fields = map[string]any{ "actor_user_id": actor.UserID , "actor_name": actor.Name }
+	if actor.KeyID != "" {
+		fields[ "actor_key_id" ] = actor.KeyID
+		fields[ "actor_key_name" ] = actor.KeyName
+	}
+	return
 }
 
 type Request struct {
@@ -106,6 +123,7 @@ func ( entry Entry ) owned() ( result Entry ) {
 	result.IP = strings.Clone( entry.IP )
 	result.UA = strings.Clone( entry.UA )
 	result.Msg = strings.Clone( entry.Msg )
+	result.Scope = strings.Clone( entry.Scope )
 	if entry.Request != nil {
 		request := *entry.Request
 		request.Method = strings.Clone( request.Method )
@@ -128,60 +146,5 @@ func ( entry Entry ) owned() ( result Entry ) {
 // Anonymous is the Actor of a request nobody signed in made.
 func Anonymous() ( actor *Actor ) {
 	actor = &Actor{ Method: "anon" }
-	return
-}
-
-// The path prefixes whose next segment is a credential: a login link, an
-// invite link. Opening one is logged; the credential is not.
-var secretPathPrefixes = []string{ "/login/" , "/join/" , "/i/" }
-
-// Query parameters whose values are never written, whatever route they are on.
-var secretQueryKeys = map[string]bool{
-	"token": true , "key": true , "secret": true , "code": true ,
-	"credential": true , "csrf_token": true , "pin": true , "password": true ,
-	"password_digest": true , "challenge": true , "recovery_code": true ,
-}
-
-const maxPathLength = 300
-
-// Redact makes a request path safe to keep: the credential in a login or
-// invite link becomes "…", secret-looking query values become "…", and the
-// whole is capped so a pathological URL cannot bloat a line.
-func Redact( path string , raw_query string ) ( result string ) {
-	result = path
-	for _ , prefix := range secretPathPrefixes {
-		if strings.HasPrefix( result , prefix ) && len( result ) > len( prefix ) {
-			result = prefix + "…"
-			break
-		}
-	}
-	if raw_query != "" {
-		values , err := url.ParseQuery( raw_query )
-		if err != nil {
-			result += "?…"
-		} else {
-			for name := range values {
-				if secretQueryKeys[ strings.ToLower( name ) ] {
-					values.Set( name , "…" )
-				}
-			}
-			result += "?" + values.Encode()
-		}
-	}
-	if len( result ) > maxPathLength {
-		result = result[ :maxPathLength ] + "…"
-	}
-	return
-}
-
-// Truncate caps a string from a browser or a header at max bytes, on a rune
-// boundary.
-func Truncate( value string , max int ) ( result string ) {
-	result = value
-	if len( result ) <= max { return }
-	result = result[ :max ]
-	for len( result ) > 0 && utf8.ValidString( result ) == false {
-		result = result[ :len( result ) - 1 ]
-	}
 	return
 }

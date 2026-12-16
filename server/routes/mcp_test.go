@@ -1,8 +1,8 @@
 package routes
 
 import (
-	io "io"
 	json "encoding/json"
+	io "io"
 	http "net/http"
 	filepath "path/filepath"
 	strings "strings"
@@ -43,17 +43,13 @@ func newMCPFixture( t *testing.T ) ( fixture *mcpFixture ) {
 		SecretKey:      strings.Repeat( "ab" , 32 ),
 		CookieName:     "session",
 		APIKeysEnabled: true,
+		PortalEnabled:    true,
 		MCPEnabled:     true,
 		InviteLinksEnabled: true,
 		Webhooks:       config.WebhooksConfig{ Enabled: true },
 		SessionTTL:     time.Hour,
 	}
-	store , err := db.Open( cfg )
-	if err != nil { t.Fatal( err ) }
-	t.Cleanup( func() { store.Close() } )
-
-	owner , _ := models.CreateUser( store , "Owner" , models.RoleAdmin )
-	if _ , err = models.EnsureOwner( store ); err != nil { t.Fatal( err ) }
+	manager , store , owner := testInstance( t , cfg )
 	member , _ := models.CreateUser( store , "Member" , models.RoleUser )
 	admin_key , _ , err := models.IssueAPIKey( store , owner.ID , "admin" , models.RoleAdmin , time.Hour )
 	if err != nil { t.Fatal( err ) }
@@ -63,8 +59,9 @@ func newMCPFixture( t *testing.T ) ( fixture *mcpFixture ) {
 
 	static_server , _ := static.New( fstest.MapFS{ "index.html": { Data: []byte( "index" ) } } )
 	settings := config.NewStaticHolder( cfg )
-	handlers := New( store , settings , security.New( store , settings ) , nil , static_server , "test" )
+	handlers := New( manager , settings , security.New( manager , settings ) , nil , static_server , "test" )
 	app := fiber.New()
+	app.Use( checkReplies( t ) )
 	handlers.Register( app )
 
 	fixture = &mcpFixture{ app: app , store: store , cfg: cfg , owner: owner , member: member , admin_key: admin_key , user_key: user_key }
@@ -173,7 +170,7 @@ func TestMCPAuthentication( t *testing.T ) {
 	login , _ := models.IssueLoginToken( fixture.store , fixture.owner.ID , time.Hour )
 	signed , err := models.RedeemLoginToken( fixture.store , login , models.SignInRules{ SessionTTL: time.Hour } )
 	if err != nil { t.Fatal( err ) }
-	cookie , _ := encryption.ChaChaEncryptString( fixture.cfg.SecretKey , signed.SessionCredential )
+	cookie , _ := encryption.ChaChaEncryptString( encryption.SubKey( fixture.cfg.SecretKey , encryption.PurposeCookie ) , signed.SessionCredential )
 	if status , _ := fixture.post( t , "" , rpc( "ping" , `{}` ) , "Cookie" , "session="+cookie ); status != 403 {
 		t.Errorf( "session: status %d, want 403" , status )
 	}
@@ -245,8 +242,138 @@ func TestMCPAdminToolsKeepTheRules( t *testing.T ) {
 	}
 }
 
+// S1 through MCP: a non-owner admin's key cannot get the owner, or another
+// admin, a login link.
+func TestMCPLoginLinksKeepTheOwnerRule( t *testing.T ) {
+	fixture := newMCPFixture( t )
+	fixture.cfg.LoginTokenTTL = 30 * time.Minute
+	fixture.cfg.MultiUseLoginTokenTTL = time.Hour
+	second , _ := models.CreateUser( fixture.store , "Second" , models.RoleAdmin )
+	third , _ := models.CreateUser( fixture.store , "Third" , models.RoleAdmin )
+	key , _ , err := models.IssueAPIKey( fixture.store , second.ID , "ops" , models.RoleAdmin , time.Hour )
+	if err != nil { t.Fatal( err ) }
+	for _ , tool := range []string{ "admin_reissue_login" , "admin_cancel_login_link" } {
+		for _ , target := range []*models.User{ fixture.owner , third } {
+			_ , reply := fixture.post( t , key , callTool( tool , `{"user_id":`+itoa( target.ID )+`}` ) )
+			if failed , text := toolFailed( t , reply ); failed == false || strings.Contains( text , "owner" ) == false {
+				t.Errorf( "%s for #%d: %s" , tool , target.ID , text )
+			}
+		}
+	}
+	_ , reply := fixture.post( t , fixture.admin_key , callTool( "admin_reissue_login" , `{"user_id":`+itoa( third.ID )+`}` ) )
+	if failed , text := toolFailed( t , reply ); failed { t.Errorf( "the owner reissuing for an admin: %s" , text ) }
+}
+
+func TestMCPAccountTools( t *testing.T ) {
+	fixture := newMCPFixture( t )
+
+	// An admin key makes an account and gets a full address to hand over.
+	_ , reply := fixture.post( t , fixture.admin_key , callTool( "admin_create_user" , `{"display_name":"Bob","role":"user","max_uses":2}` ) )
+	failed , text := toolFailed( t , reply )
+	if failed || strings.Contains( text , `"login_url":"http` ) == false || strings.Contains( text , "/login/" ) == false {
+		t.Fatalf( "admin_create_user: %s" , text )
+	}
+
+	// S9: a key makes itself a login link only once its account allowed it.
+	_ , reply = fixture.post( t , fixture.admin_key , callTool( "create_my_login_link" , `{}` ) )
+	if failed , text = toolFailed( t , reply ); failed == false || strings.Contains( text , "may not make sign-in links" ) == false {
+		t.Errorf( "a key made its own login link unasked: %s" , text )
+	}
+	if _ , err := models.SetAPIKeySignIn( fixture.store , strings.Split( fixture.admin_key , "." )[ 1 ] , fixture.owner.ID , true ); err != nil { t.Fatal( err ) }
+	_ , reply = fixture.post( t , fixture.admin_key , callTool( "create_my_login_link" , `{}` ) )
+	if failed , text = toolFailed( t , reply ); failed || strings.Contains( text , "login_url" ) == false {
+		t.Errorf( "allowed key's own link: %s" , text )
+	}
+
+	// The owner rules hold through the tools.
+	_ , reply = fixture.post( t , fixture.admin_key , callTool( "admin_set_user_role" , `{"user_id":`+itoa( fixture.owner.ID )+`,"role":"user"}` ) )
+	if failed , _ = toolFailed( t , reply ); failed == false { t.Errorf( "changed your own role" ) }
+	_ , reply = fixture.post( t , fixture.admin_key , callTool( "admin_rename_user" , `{"user_id":`+itoa( fixture.member.ID )+`,"display_name":"Mem"}` ) )
+	if failed , text = toolFailed( t , reply ); failed { t.Errorf( "rename: %s" , text ) }
+}
+
 func itoa( value uint64 ) ( result string ) {
 	encoded , _ := json.Marshal( value )
 	result = string( encoded )
 	return
+}
+
+// A file goes up and comes back the way the tools describe: start and finish
+// through /mcp, the bytes over plain HTTP with the same key.
+func TestMCPFilesTravelOverHTTP( t *testing.T ) {
+	fixture := newMCPFixture( t )
+	directory := t.TempDir()
+	fixture.cfg.Files = config.FilesConfig{
+		Enabled: true , MaxFileBytes: 16 << 20 , QuotaBytesPerUser: 16 << 20 , AbandonedAfter: time.Hour,
+		Dir: filepath.Join( directory , "files" ) , UploadsDir: filepath.Join( directory , "uploads" ),
+	}
+	key := fixture.user_key
+	content := strings.Repeat( "agent upload " , 100 )
+	keyed := func( method string , url string , body string , content_type string ) ( status int , text string ) {
+		request , _ := http.NewRequest( method , url , strings.NewReader( body ) )
+		request.Header.Set( "Authorization" , "Bearer " + key )
+		if content_type != "" { request.Header.Set( "Content-Type" , content_type ) }
+		response , err := fixture.app.Test( request )
+		if err != nil { t.Fatal( err ) }
+		raw , _ := io.ReadAll( response.Body )
+		status , text = response.StatusCode , string( raw )
+		return
+	}
+
+	_ , reply := fixture.post( t , key , callTool( "files_start_upload" , `{"name":"notes.txt","size":`+itoa( uint64( len( content ) ) )+`}` ) )
+	failed , text := toolFailed( t , reply )
+	if failed { t.Fatalf( "start: %s" , text ) }
+	var started struct {
+		ID       string `json:"id"`
+		Chunks   int    `json:"chunks"`
+		ChunkURL string `json:"chunk_url"`
+	}
+	json.Unmarshal( []byte( text ) , &started )
+	if started.Chunks != 1 || strings.Contains( started.ChunkURL , "/api/files/"+started.ID+"/chunks/{index}" ) == false {
+		t.Fatalf( "start answered %s" , text )
+	}
+	chunk_path := strings.Replace( started.ChunkURL[ strings.Index( started.ChunkURL , "/api/" ): ] , "{index}" , "0" , 1 )
+	if status , body := keyed( http.MethodPost , chunk_path , content , "application/octet-stream" ); status != 200 {
+		t.Fatalf( "chunk: %d %s" , status , body )
+	}
+
+	_ , reply = fixture.post( t , key , callTool( "files_finish_upload" , `{"file_id":"`+started.ID+`"}` ) )
+	if failed , text := toolFailed( t , reply ); failed || strings.Contains( text , `"state":"ready"` ) == false {
+		t.Fatalf( "finish: %s" , text )
+	}
+	_ , reply = fixture.post( t , key , callTool( "files_download_url" , `{"file_id":"`+started.ID+`"}` ) )
+	failed , text = toolFailed( t , reply )
+	var where struct {
+		URL string `json:"url"`
+	}
+	json.Unmarshal( []byte( text ) , &where )
+	if failed || strings.HasSuffix( where.URL , "/api/files/"+started.ID+"/download" ) == false {
+		t.Fatalf( "download url: %s" , text )
+	}
+	if status , body := keyed( http.MethodGet , where.URL[ strings.Index( where.URL , "/api/" ): ] , "" , "" ); status != 200 || body != content {
+		t.Fatalf( "download: %d, %d bytes" , status , len( body ) )
+	}
+
+	// The same refusals as the route: someone else's file is no file.
+	member_key , _ , err := models.IssueAPIKey( fixture.store , fixture.member.ID , "member" , models.RoleUser , time.Hour )
+	if err != nil { t.Fatal( err ) }
+	_ , reply = fixture.post( t , member_key , callTool( "files_rename" , `{"file_id":"`+started.ID+`","name":"x.txt"}` ) )
+	if failed , text := toolFailed( t , reply ); failed == false || strings.Contains( text , "no such file" ) == false {
+		t.Fatalf( "renaming another key's file: %s" , text )
+	}
+	_ , reply = fixture.post( t , key , callTool( "files_delete" , `{"file_id":"`+started.ID+`"}` ) )
+	if failed , text := toolFailed( t , reply ); failed {
+		t.Fatalf( "delete: %s" , text )
+	}
+	_ , reply = fixture.post( t , key , callTool( "files_restore" , `{"file_id":"`+started.ID+`"}` ) )
+	if failed , text := toolFailed( t , reply ); failed {
+		t.Fatalf( "restore: %s" , text )
+	}
+
+	// Switched off, the tools are gone like the routes.
+	fixture.cfg.Files.Enabled = false
+	_ , reply = fixture.post( t , key , rpc( "tools/list" , `{}` ) )
+	if strings.Contains( strings.Join( toolNames( reply ) , "," ) , "files_" ) {
+		t.Errorf( "files tools listed with files off: %v" , toolNames( reply ) )
+	}
 }

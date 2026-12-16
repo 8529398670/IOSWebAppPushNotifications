@@ -6,6 +6,8 @@ import (
 
 	fiber "github.com/gofiber/fiber/v3"
 
+	apidoc "ipb/server/apidoc"
+	config "ipb/server/config"
 	errorpage "ipb/server/errorpage"
 	logs "ipb/server/logs"
 )
@@ -14,10 +16,18 @@ import (
 // message is never handed to a client: the detail goes to stdout and the
 // activity log, and the client gets a generic message and the reference that
 // finds it there. A browser loading a page gets the same thing as a page.
-func NewErrorHandler( pages *errorpage.Pages ) ( handler fiber.ErrorHandler ) {
+//
+// A request the server refuses before routing it (a body over the limit) never
+// met RequestID or SecurityHeaders; this gives that answer the same reference
+// and headers. settings may be nil, which leaves the headers off.
+func NewErrorHandler( pages *errorpage.Pages , settings *config.Holder ) ( handler fiber.ErrorHandler ) {
 	handler = func( c fiber.Ctx , handler_err error ) ( response_err error ) {
+		if RequestIDFrom( c ) == "" {
+			assignRequestID( c )
+			if settings != nil { setSecurityHeaders( c , settings.Get().SecureCookies ) }
+		}
 		code := errorStatus( handler_err )
-		body := fiber.Map{ "error": statusText( code ) }
+		body := apidoc.ErrorBody( code , statusText( code ) , "" )
 		id := ""
 		if code >= 500 {
 			id = RequestIDFrom( c )
@@ -55,6 +65,8 @@ func statusText( code int ) ( result string ) {
 		result = "forbidden"
 	case code == fiber.StatusMethodNotAllowed:
 		result = "method not allowed"
+	case code == fiber.StatusRequestEntityTooLarge:
+		result = "request body too large"
 	case code == fiber.StatusTooManyRequests:
 		result = "too many requests"
 	case code >= 500:

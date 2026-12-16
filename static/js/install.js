@@ -17,7 +17,7 @@ const Install = {
   },
 
   onInstallLink() {
-    return window.location.pathname.indexOf( "/i/" ) === 0;
+    return window.location.pathname.indexOf( "/install/" ) === 0;
   },
 
   takeLaunchCredential() {
@@ -53,7 +53,7 @@ const Install = {
     Dom.onSubmit( Dom.get( "paste-link-form" ) , async ( event ) => {
       event.preventDefault();
       const value = Dom.get( "paste-link" ).value.trim();
-      const found = value.match( /\/(login|join)\/[^\s]+/ );
+      const found = value.match( /\/(login|join|view)\/[^\s]+/ );
       if ( !found ) {
         App.showError( I18n.get( "signed_out.paste_invalid" ) );
         return;
@@ -62,21 +62,21 @@ const Install = {
     } );
   },
 
-  init() {
-    const show = this.onIOS() && !this.standalone();
+  init( me ) {
+    const show = this.onIOS() && !this.standalone() && !me.viewing;
     Dom.show( Dom.get( "install-card" ) , show );
     if ( !show ) return;
     const linked = this.onInstallLink();
     Dom.show( Dom.get( "install-prepare" ) , !linked );
     Dom.show( Dom.get( "install-steps" ) , linked );
     const button = Dom.get( "install-prepare-button" );
-    button.addEventListener( "click" , () => Dom.busy( button , async () => {
+    Dom.onPress( button , async () => {
       try {
         const link = await Api.post( "/api/push/install-link" );
         window.location.assign( link.install_path );
       } catch ( error ) {
         App.showError( error.message );
       }
-    } ) );
+    } );
   },
 };

@@ -1,9 +1,7 @@
 package models
 
 import (
-	json "encoding/json"
 	errors "errors"
-	fmt "fmt"
 	strings "strings"
 	time "time"
 	unicode "unicode"
@@ -60,8 +58,8 @@ func cleanCode( code string ) ( result string ) {
 	return
 }
 
-func matchesTOTP( encrypted_secret string , code string , after_step uint64 , secret_key string ) ( step uint64 , ok bool , err error ) {
-	secret , err := encryption.ChaChaDecryptBase64String( secret_key , encrypted_secret )
+func matchesTOTP( encrypted_secret string , code string , after_step uint64 , root string ) ( step uint64 , ok bool , err error ) {
+	secret , err := encryption.ChaChaDecryptBase64String( encryption.SubKey( root , encryption.PurposeTOTP ) , encrypted_secret )
 	if err != nil { return }
 	step , ok , err = encryption.TOTPMatch( secret , code , time.Now().Unix() , after_step )
 	return
@@ -81,7 +79,7 @@ func isDigits( code string ) ( result bool ) {
 //
 // It changes the user it is given, so the caller decides when that is stored
 // -- in the transaction that does whatever the code was for.
-func checkCode( user *User , code string , secret_key string ) ( method string , err error ) {
+func checkCode( user *User , code string , root string ) ( method string , err error ) {
 	code = cleanCode( code )
 	if code == "" {
 		err = ErrWrongCode
@@ -89,7 +87,7 @@ func checkCode( user *User , code string , secret_key string ) ( method string ,
 	}
 
 	if len( code ) == encryption.TOTPDigits && isDigits( code ) {
-		step , ok , match_err := matchesTOTP( user.TOTPSecret , code , user.TOTPLastStep , secret_key )
+		step , ok , match_err := matchesTOTP( user.TOTPSecret , code , user.TOTPLastStep , root )
 		if match_err != nil {
 			err = match_err
 			return
@@ -124,14 +122,22 @@ func checkCode( user *User , code string , secret_key string ) ( method string ,
 
 // StartTwoFactorSetup makes a secret for the person to add to their app, and
 // holds it until they prove it worked. Starting again replaces it.
-func StartTwoFactorSetup( store *db.Store , user_id uint64 , secret_key string ) ( secret string , err error ) {
+func StartTwoFactorSetup( store *db.Store , user_id uint64 ) ( secret string , err error ) {
 	new_secret := encryption.TOTPNewSecret()
-	encrypted , err := encryption.ChaChaEncryptString( secret_key , new_secret )
+	encrypted , err := encryption.ChaChaEncryptString( encryption.SubKey( store.Root() , encryption.PurposeTOTP ) , new_secret )
 	if err != nil { return }
 	err = store.UpdateValue( db.BucketUsers , encryption.Uint64ToBytes( user_id ) ,
 		func() any { return &User{} } ,
 		func( item any ) ( mutate_err error ) {
 			user := item.( *User )
+			if user.IsService() {
+				mutate_err = ErrServiceAccount
+				return
+			}
+			if user.IsSeat() {
+				mutate_err = ErrOwnerSeat
+				return
+			}
 			if user.TwoFactorOn() {
 				mutate_err = ErrTwoFactorOn
 				return
@@ -145,41 +151,47 @@ func StartTwoFactorSetup( store *db.Store , user_id uint64 , secret_key string )
 
 // ConfirmTwoFactorSetup turns 2FA on, once a code proves the app has the
 // secret. It returns the recovery codes -- the only time they exist in
-// readable form.
-func ConfirmTwoFactorSetup( store *db.Store , user_id uint64 , code string , secret_key string ) ( codes []string , err error ) {
+// readable form. Every session of the account but keep_session_id (the one
+// asking) ends with it.
+func ConfirmTwoFactorSetup( store *db.Store , user_id uint64 , code string , keep_session_id string ) ( codes []string , err error ) {
 	new_codes := make( []string , RecoveryCodeCount )
 	hashes := make( []string , RecoveryCodeCount )
 	for index := range new_codes {
 		new_codes[ index ] = encryption.RecoveryCode()
 		hashes[ index ] = encryption.Sha256Hex( normalizeRecoveryCode( new_codes[ index ] ) )
 	}
-	err = store.UpdateValue( db.BucketUsers , encryption.Uint64ToBytes( user_id ) ,
-		func() any { return &User{} } ,
-		func( item any ) ( mutate_err error ) {
-			user := item.( *User )
-			if user.TwoFactorOn() {
-				mutate_err = ErrTwoFactorOn
-				return
-			}
-			if user.TOTPPending == "" {
-				mutate_err = ErrWrongCode
-				return
-			}
-			step , ok , match_err := matchesTOTP( user.TOTPPending , cleanCode( code ) , 0 , secret_key )
-			if match_err != nil {
-				mutate_err = match_err
-				return
-			}
-			if ok == false {
-				mutate_err = ErrWrongCode
-				return
-			}
-			user.TOTPSecret = user.TOTPPending
-			user.TOTPPending = ""
-			user.TOTPLastStep = step
-			user.RecoveryHashes = hashes
+	err = store.Write( func( tx *db.Tx ) ( tx_err error ) {
+		key := encryption.Uint64ToBytes( user_id )
+		user := &User{}
+		if tx_err = tx.Get( db.BucketUsers , key , user ); tx_err != nil { return }
+		if user.TwoFactorOn() {
+			tx_err = ErrTwoFactorOn
 			return
-		} )
+		}
+		if user.TOTPPending == "" {
+			tx_err = ErrWrongCode
+			return
+		}
+		step , ok , match_err := matchesTOTP( user.TOTPPending , cleanCode( code ) , 0 , store.Root() )
+		if match_err != nil {
+			tx_err = match_err
+			return
+		}
+		if ok == false {
+			tx_err = ErrWrongCode
+			return
+		}
+		user.TOTPSecret = user.TOTPPending
+		user.TOTPPending = ""
+		user.TOTPLastStep = step
+		user.RecoveryHashes = hashes
+		if tx_err = tx.Put( db.BucketUsers , key , user ); tx_err != nil { return }
+		// S15: turning on two-factor is what someone does who fears another
+		// device has their account. Every other session ends with it, or the
+		// attacker's would stay signed in past the very step meant to stop it.
+		_ , tx_err = destroyOtherSessionsForUser( tx , user_id , keep_session_id )
+		return
+	} )
 	if err == nil { codes = new_codes }
 	return
 }
@@ -194,7 +206,7 @@ func clearTwoFactor( user *User ) {
 
 // DisableTwoFactor turns 2FA off, which takes a valid code: a stolen session
 // must not be able to remove it.
-func DisableTwoFactor( store *db.Store , user_id uint64 , code string , secret_key string ) ( err error ) {
+func DisableTwoFactor( store *db.Store , user_id uint64 , code string ) ( err error ) {
 	err = store.UpdateValue( db.BucketUsers , encryption.Uint64ToBytes( user_id ) ,
 		func() any { return &User{} } ,
 		func( item any ) ( mutate_err error ) {
@@ -203,56 +215,9 @@ func DisableTwoFactor( store *db.Store , user_id uint64 , code string , secret_k
 				mutate_err = ErrTwoFactorOff
 				return
 			}
-			if _ , mutate_err = checkCode( user , code , secret_key ); mutate_err != nil { return }
+			if _ , mutate_err = checkCode( user , code , store.Root() ); mutate_err != nil { return }
 			clearTwoFactor( user )
 			return
 		} )
-	return
-}
-
-// rekeyFields is every field sealed on its own with the secret key, by bucket.
-var rekeyFields = map[string][]string{
-	db.BucketUsers:    { "totp_secret" , "totp_pending" },
-	db.BucketWebhooks: { "secret" },
-	db.BucketFiles:    { "key" },
-	db.BucketPushKeys: { "private_key" },
-}
-
-// RekeyRecord is what moving the database to a new key has to do beyond the
-// record's own encryption: a TOTP secret is encrypted again on its own (see
-// the top of this file), so it has to be opened with the old key and sealed
-// with the new one. Anything else that encrypts a field with the secret key
-// belongs here too, or that field is lost at the next rotation.
-//
-// The record is edited as raw JSON so that fields this code never touches
-// come back exactly as they went in.
-func RekeyRecord( old_key string , new_key string ) ( rewrite func( bucket string , plain []byte ) ( []byte , error ) ) {
-	rewrite = func( bucket string , plain []byte ) ( result []byte , err error ) {
-		result = plain
-		fields := rekeyFields[ bucket ]
-		if len( fields ) == 0 { return }
-		record := map[string]json.RawMessage{}
-		if err = json.Unmarshal( plain , &record ); err != nil { return }
-		changed := false
-		for _ , field := range fields {
-			raw , present := record[ field ]
-			if present == false { continue }
-			var sealed string
-			if err = json.Unmarshal( raw , &sealed ); err != nil { return }
-			if sealed == "" { continue }
-			secret , open_err := encryption.ChaChaDecryptBase64String( old_key , sealed )
-			if open_err != nil {
-				err = fmt.Errorf( "%s: %w" , field , open_err )
-				return
-			}
-			if sealed , err = encryption.ChaChaEncryptString( new_key , secret ); err != nil { return }
-			if record[ field ] , err = json.Marshal( sealed ); err != nil { return }
-			changed = true
-		}
-		if changed {
-			result , err = json.Marshal( record )
-		}
-		return
-	}
 	return
 }

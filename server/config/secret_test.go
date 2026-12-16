@@ -125,6 +125,22 @@ func TestFreshInstallGetsAKeyButExistingDataDoesNot( t *testing.T ) {
 	}
 }
 
+func TestControlDBAloneStopsANewKey( t *testing.T ) {
+	useTestDefaults( t )
+	dir := t.TempDir()
+	path := filepath.Join( dir , "config.yaml" )
+	os.WriteFile( path , defaultsYAML , 0o600 )
+	file , _ := ReadFile( path )
+
+	// After instances there is no top-level app.db, only control.db.
+	database := filepath.Join( dir , DatabaseFileName )
+	os.WriteFile( filepath.Join( dir , ControlFileName ) , []byte( "x" ) , 0o600 )
+	if _ , err := resolveSecret( file , path , database ); err == nil || strings.Contains( err.Error() , "Restore secret.key" ) == false {
+		t.Fatalf( "expected a refusal, got %v" , err )
+	}
+	if isFile( SecretPathFor( path ) ) { t.Fatal( "a key was created beside existing data" ) }
+}
+
 func TestDefaultsCarryNoSecret( t *testing.T ) {
 	useTestDefaults( t )
 	for _ , produce := range []func() ( []byte , error ){ NewFileContent , ExampleFileContent } {

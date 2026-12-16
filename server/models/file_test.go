@@ -56,8 +56,8 @@ func stored( t *testing.T , store *db.Store , cfg *config.Config , user_id uint6
 	return
 }
 
-func readAll( cfg *config.Config , file *File ) ( content []byte , err error ) {
-	reader , err := OpenFile( cfg , file )
+func readAll( store *db.Store , file *File ) ( content []byte , err error ) {
+	reader , err := OpenFile( store , file )
 	if err != nil { return }
 	defer reader.Close()
 	content , err = io.ReadAll( reader )
@@ -70,7 +70,7 @@ func TestAFileComesBackExactly( t *testing.T ) {
 		content := pattern( size )
 		file := stored( t , store , cfg , 1 , content )
 		if file.State != FileReady { t.Fatalf( "%d: state %s" , size , file.State ) }
-		back , err := readAll( cfg , file )
+		back , err := readAll( store , file )
 		if err != nil { t.Fatalf( "%d: %v" , size , err ) }
 		if bytes.Equal( back , content ) == false { t.Fatalf( "%d: came back different" , size ) }
 	}
@@ -80,7 +80,7 @@ func TestNothingOnDiskIsInTheClear( t *testing.T ) {
 	store , cfg := fileFixture( t )
 	marker := []byte( "the plain text of this file" )
 	file := stored( t , store , cfg , 1 , bytes.Repeat( marker , 1000 ) )
-	raw , err := os.ReadFile( finishedPath( cfg , file.ID ) )
+	raw , err := os.ReadFile( finishedPath( store , file.ID ) )
 	if err != nil { t.Fatal( err ) }
 	if bytes.Contains( raw , marker ) { t.Fatal( "the file is on disk in the clear" ) }
 }
@@ -91,33 +91,33 @@ func TestAPieceOnlyOpensInItsOwnPlace( t *testing.T ) {
 	piece := config.FileChunkBytes + fileChunkOverhead
 
 	swapped := stored( t , store , cfg , 1 , content )
-	path := finishedPath( cfg , swapped.ID )
+	path := finishedPath( store , swapped.ID )
 	raw , _ := os.ReadFile( path )
 	reordered := append( append( append( []byte{} , raw[ piece:2 * piece ]... ) , raw[ :piece ]... ) , raw[ 2 * piece: ]... )
 	os.WriteFile( path , reordered , 0o600 )
-	if _ , err := readAll( cfg , swapped ); err == nil { t.Fatal( "reordered pieces opened" ) }
+	if _ , err := readAll( store , swapped ); err == nil { t.Fatal( "reordered pieces opened" ) }
 
 	other := stored( t , store , cfg , 1 , content )
 	foreign := stored( t , store , cfg , 1 , content )
-	raw , _ = os.ReadFile( finishedPath( cfg , foreign.ID ) )
-	os.WriteFile( finishedPath( cfg , other.ID ) , raw , 0o600 )
-	if _ , err := readAll( cfg , other ); err == nil { t.Fatal( "another file's data opened" ) }
+	raw , _ = os.ReadFile( finishedPath( store , foreign.ID ) )
+	os.WriteFile( finishedPath( store , other.ID ) , raw , 0o600 )
+	if _ , err := readAll( store , other ); err == nil { t.Fatal( "another file's data opened" ) }
 
 	changed := stored( t , store , cfg , 1 , content )
-	raw , _ = os.ReadFile( finishedPath( cfg , changed.ID ) )
+	raw , _ = os.ReadFile( finishedPath( store , changed.ID ) )
 	raw[ 100 ] ^= 1
-	os.WriteFile( finishedPath( cfg , changed.ID ) , raw , 0o600 )
-	if _ , err := readAll( cfg , changed ); err == nil { t.Fatal( "a changed byte opened" ) }
+	os.WriteFile( finishedPath( store , changed.ID ) , raw , 0o600 )
+	if _ , err := readAll( store , changed ); err == nil { t.Fatal( "a changed byte opened" ) }
 
 	// A whole piece cut off is the wrong size, and the count in what each
 	// piece is sealed to would refuse it anyway.
 	cut := stored( t , store , cfg , 1 , content )
-	raw , _ = os.ReadFile( finishedPath( cfg , cut.ID ) )
-	os.WriteFile( finishedPath( cfg , cut.ID ) , raw[ :2 * piece ] , 0o600 )
-	if _ , err := OpenFile( cfg , cut ); errors.Is( err , ErrFileMissing ) == false { t.Fatalf( "cut: %v" , err ) }
+	raw , _ = os.ReadFile( finishedPath( store , cut.ID ) )
+	os.WriteFile( finishedPath( store , cut.ID ) , raw[ :2 * piece ] , 0o600 )
+	if _ , err := OpenFile( store , cut ); errors.Is( err , ErrFileMissing ) == false { t.Fatalf( "cut: %v" , err ) }
 	shorter := *cut
 	shorter.Chunks , shorter.Size = 2 , int64( 2 * config.FileChunkBytes )
-	if _ , err := readAll( cfg , &shorter ); err == nil { t.Fatal( "a shortened record opened" ) }
+	if _ , err := readAll( store , &shorter ); err == nil { t.Fatal( "a shortened record opened" ) }
 }
 
 func TestChunkWritesSurviveARetryAndRefuseGaps( t *testing.T ) {
@@ -137,7 +137,7 @@ func TestChunkWritesSurviveARetryAndRefuseGaps( t *testing.T ) {
 	if err = WriteFileChunk( store , cfg , file , 1 , content[ config.FileChunkBytes: ] ); err != nil { t.Fatal( err ) }
 	file , _ = GetFile( store , file.ID )
 	if file , err = FinishFile( store , cfg , file ); err != nil { t.Fatal( err ) }
-	back , err := readAll( cfg , file )
+	back , err := readAll( store , file )
 	if err != nil || bytes.Equal( back , content ) == false { t.Fatalf( "%v" , err ) }
 }
 
@@ -147,8 +147,8 @@ func TestFinishGoesOnAfterACrashBeforeTheRecord( t *testing.T ) {
 	file , _ := CreateFile( store , cfg , 1 , "a" , "" , 10 )
 	if err := WriteFileChunk( store , cfg , file , 0 , content ); err != nil { t.Fatal( err ) }
 	file , _ = GetFile( store , file.ID )
-	os.MkdirAll( cfg.Files.Dir , 0o700 )
-	if err := os.Rename( uploadPath( cfg , file.ID ) , finishedPath( cfg , file.ID ) ); err != nil { t.Fatal( err ) }
+	os.MkdirAll( store.FilesDir() , 0o700 )
+	if err := os.Rename( uploadPath( store , file.ID ) , finishedPath( store , file.ID ) ); err != nil { t.Fatal( err ) }
 	finished , err := FinishFile( store , cfg , file )
 	if err != nil || finished.State != FileReady { t.Fatalf( "%v %v" , finished , err ) }
 }
@@ -237,8 +237,8 @@ func TestTheSweep( t *testing.T ) {
 
 	orphaned := stored( t , store , cfg , 9999 , pattern( 10 ) )
 
-	old_stray := filepath.Join( cfg.Files.Dir , "stray" )
-	new_stray := filepath.Join( cfg.Files.UploadsDir , "arriving" )
+	old_stray := filepath.Join( store.FilesDir() , "stray" )
+	new_stray := filepath.Join( store.UploadsDir() , "arriving" )
 	os.WriteFile( old_stray , []byte( "x" ) , 0o600 )
 	os.WriteFile( new_stray , []byte( "x" ) , 0o600 )
 	aged := time.Now().Add( -2 * fileStrayAge )
@@ -249,14 +249,14 @@ func TestTheSweep( t *testing.T ) {
 	if removed != 3 || strays != 1 { t.Fatalf( "removed %d, strays %d" , removed , strays ) }
 	for _ , gone := range []*File{ deleted , abandoned , orphaned } {
 		if _ , err = GetFile( store , gone.ID ); errors.Is( err , db.ErrNotFound ) == false { t.Fatalf( "record: %v" , err ) }
-		for _ , path := range []string{ uploadPath( cfg , gone.ID ) , finishedPath( cfg , gone.ID ) } {
+		for _ , path := range []string{ uploadPath( store , gone.ID ) , finishedPath( store , gone.ID ) } {
 			if _ , err = os.Stat( path ); err == nil { t.Fatalf( "%s is still there" , path ) }
 		}
 	}
 	for _ , alive := range []*File{ kept , recent , active } {
 		if _ , err = GetFile( store , alive.ID ); err != nil { t.Fatal( err ) }
 	}
-	if _ , err = readAll( cfg , kept ); err != nil { t.Fatal( err ) }
+	if _ , err = readAll( store , kept ); err != nil { t.Fatal( err ) }
 	if _ , err = os.Stat( old_stray ); err == nil { t.Fatal( "the old stray is still there" ) }
 	if _ , err = os.Stat( new_stray ); err != nil { t.Fatal( "the young stray was removed" ) }
 }

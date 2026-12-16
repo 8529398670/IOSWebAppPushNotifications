@@ -22,7 +22,7 @@ self.addEventListener( "push" , ( event ) => {
   const shown = self.registration.showNotification( notification.title || "iPB" , {
     body: notification.body || "",
     silent: notification.silent === true,
-    data: { navigate: notification.navigate || "/#inbox" },
+    data: { navigate: notification.navigate || "/inbox" },
   } );
   const badge = notification.app_badge && self.navigator.setAppBadge
     ? self.navigator.setAppBadge( Number( notification.app_badge ) )
@@ -32,7 +32,7 @@ self.addEventListener( "push" , ( event ) => {
 
 self.addEventListener( "notificationclick" , ( event ) => {
   event.notification.close();
-  const target = ( event.notification.data && event.notification.data.navigate ) || "/#inbox";
+  const target = ( event.notification.data && event.notification.data.navigate ) || "/inbox";
   event.waitUntil( ( async () => {
     const open = await self.clients.matchAll( { type: "window" , includeUncontrolled: true } );
     for ( const client of open ) {

@@ -23,6 +23,10 @@ const Api = {
       throw new Error( I18n.get( "errors.network" ) || networkError.message );
     }
 
+    // Which build answered: a page left open across a deploy hears about it
+    // here (fresh.js). Not every page loads fresh.js.
+    if ( typeof Fresh !== "undefined" ) Fresh.heard( response.headers.get( "X-App-Version" ) );
+
     let payload = {};
     try {
       payload = await response.json();
@@ -49,7 +53,7 @@ const Api = {
   // nothing on this page can work. Say so, rather than leaving every button to
   // fail one at a time.
   sessionEnded() {
-    window.location.replace( "/?login=ended" );
+    window.location.replace( "/signed-out/ended" );
   },
 
   // A failure on the server's side comes with a reference, which is the one
@@ -118,6 +122,15 @@ const Api = {
     return this.post( "/api/account/rename" , body );
   },
   setPin( pin )                { return this.post( "/api/account/pin" , { pin: pin } ); },
+  // The whole set of changed keys; {} puts them all back. See shortcuts.js.
+  setShortcuts( shortcuts )    { return this.post( "/api/account/shortcuts" , { shortcuts: shortcuts } ); },
+  // Your whole list of themes (null: back to the defaults), the built-in
+  // themes it has seen and the one you use; or only the one you use. See theme.js.
+  setThemes( themes , id , builtins ) { return this.post( "/api/account/themes" , { themes: themes , theme_id: id , builtins: builtins || 0 } ); },
+  setTheme( id )               { return this.post( "/api/account/theme" , { theme_id: id } ); },
+  // The themes everyone without their own list sees; null is the built-in ones.
+  themeDefaults()              { return this.request( "/api/admin/theme-defaults" ); },
+  setThemeDefaults( themes , builtins ) { return this.post( "/api/admin/theme-defaults" , { themes: themes , builtins: builtins || 0 } ); },
   // digest is what password.js derived; the password itself is never sent.
   // An empty digest removes the password.
   setPassword( username , digest , code ) {
@@ -126,18 +139,50 @@ const Api = {
   startTwoFactor()             { return this.post( "/api/account/two-factor/start" ); },
   confirmTwoFactor( code )     { return this.post( "/api/account/two-factor/confirm" , { code: code } ); },
   disableTwoFactor( code )     { return this.post( "/api/account/two-factor/disable" , { code: code } ); },
-  createMyLoginLink()          { return this.post( "/api/account/login-link" ); },
+  // options is LoginLinks.body: how often and how long the link works.
+  createMyLoginLink( options ) { return this.post( "/api/account/login-link" , options ); },
+  cancelMyLoginLink()          { return this.post( "/api/account/login-link/cancel" ); },
   logout()                     { return this.post( "/api/logout" ); },
+  // The one POST with no CSRF token, like login: opening a view link spends it.
+  // auto is the page opening it with no button pressed; a link not made for
+  // that answers 409 and spends nothing.
+  openView( credential , auto ) {
+    const body = { credential: credential };
+    if ( auto ) body.auto = true;
+    return this.request( "/api/view" , { method: "POST" , body: body } );
+  },
+  // View links: this account shown read-only to whoever holds the link.
+  // options is ViewLinks.body: label, uses and expiry, with defaults left out.
+  viewLinks()                  { return this.request( "/api/account/view-links" ); },
+  createViewLink( options )    { return this.post( "/api/account/view-links" , options ); },
+  revokeViewLink( linkId )     { return this.post( "/api/account/view-links/" + encodeURIComponent( linkId ) + "/revoke" ); },
+  userViewLinks( userId )      { return this.request( "/api/admin/users/" + userId + "/view-links" ); },
+  createUserViewLink( userId , options ) { return this.post( "/api/admin/users/" + userId + "/view-links" , options ); },
+  revokeUserViewLink( userId , linkId ) {
+    return this.post( "/api/admin/users/" + userId + "/view-links/" + encodeURIComponent( linkId ) + "/revoke" );
+  },
+  // Mirrors (admin only): one account's data kept copied into another's.
+  mirrors( userId )            { return this.request( "/api/admin/mirrors" + this.query( { user_id: userId } ) ); },
+  createMirror( fromUserId , toUserId , twoWay , onNameClash ) {
+    return this.post( "/api/admin/mirrors" , { from_user_id: fromUserId , to_user_id: toUserId , two_way: twoWay , on_name_clash: onNameClash } );
+  },
+  syncMirror( mirrorId )       { return this.post( "/api/admin/mirrors/" + encodeURIComponent( mirrorId ) + "/sync" ); },
+  deleteMirror( mirrorId , removeCopies ) {
+    return this.post( "/api/admin/mirrors/" + encodeURIComponent( mirrorId ) + "/delete" , { remove_copies: removeCopies } );
+  },
   listTeam( offset )           { return this.request( "/api/team" + this.query( { offset: offset } ) ); },
-  listUsers( offset , search ) { return this.request( "/api/admin/users" + this.query( { offset: offset , q: search } ) ); },
+  // params is what Pager.params answers: the table's sort and search, or nothing.
+  listUsers( offset , params ) { return this.request( "/api/admin/users" + this.query( { offset: offset , ...params } ) ); },
   userSessions( userId , offset ) { return this.request( "/api/admin/users/" + userId + "/sessions" + this.query( { offset: offset } ) ); },
   revokeUserSession( userId , sessionId ) {
     return this.post( "/api/admin/users/" + userId + "/sessions/" + encodeURIComponent( sessionId ) + "/revoke" );
   },
-  createUser( name , role )    { return this.post( "/api/admin/users" , { display_name: name , role: role } ); },
+  createUser( name , role , options ) { return this.post( "/api/admin/users" , Object.assign( { display_name: name , role: role } , options ) ); },
   renameUser( userId , name , expect ) { return this.post( "/api/admin/users/" + userId + "/rename" , { display_name: name , expect: expect } ); },
   setUserRole( userId , role ) { return this.post( "/api/admin/users/" + userId + "/role" , { role: role } ); },
-  reissueLogin( userId )       { return this.post( "/api/admin/users/" + userId + "/reissue-login" ); },
+  setUserExpiry( userId , expiresAt ) { return this.post( "/api/admin/users/" + userId + "/expiry" , { expires_at: expiresAt } ); },
+  reissueLogin( userId , options ) { return this.post( "/api/admin/users/" + userId + "/reissue-login" , options ); },
+  cancelLoginLink( userId )    { return this.post( "/api/admin/users/" + userId + "/cancel-login-link" ); },
   setDisabled( userId , flag ) { return this.post( "/api/admin/users/" + userId + "/disabled" , { disabled: flag } ); },
   revokeAccess( userId )       { return this.post( "/api/admin/users/" + userId + "/revoke-access" ); },
   deleteUser( userId )         { return this.post( "/api/admin/users/" + userId + "/delete" ); },
@@ -145,9 +190,9 @@ const Api = {
   setPasswordAccess( userId , allowed ) {
     return this.post( "/api/owner/users/" + userId + "/password-access" , { allowed: allowed } );
   },
-  listInvites( offset )        { return this.request( "/api/admin/invite-links" + this.query( { offset: offset } ) ); },
-  createInvite( label , maxUses , days ) {
-    return this.post( "/api/admin/invite-links" , { label: label , max_uses: maxUses , days: days } );
+  listInvites( offset , params ) { return this.request( "/api/admin/invite-links" + this.query( { offset: offset , ...params } ) ); },
+  createInvite( label , maxUses , days , role ) {
+    return this.post( "/api/admin/invite-links" , { label: label , max_uses: maxUses , days: days , role: role || "user" } );
   },
   renameInvite( linkId , label , expect ) {
     return this.post( "/api/admin/invite-links/" + encodeURIComponent( linkId ) + "/rename" , { label: label , expect: expect } );
@@ -164,7 +209,7 @@ const Api = {
   // API keys. createKey's expiresInDays is passed through as-is including null,
   // because the server reads absent as "use the default" and 0 as "never
   // expires" -- collapsing them here would lose the distinction.
-  listKeys( offset )           { return this.request( "/api/keys" + this.query( { offset: offset } ) ); },
+  listKeys( offset , params )  { return this.request( "/api/keys" + this.query( { offset: offset , ...params } ) ); },
   createKey( name , role , expiresInDays ) {
     return this.post( "/api/keys" , { name: name , role: role , expires_in_days: expiresInDays } );
   },
@@ -175,10 +220,19 @@ const Api = {
   setKeyExpiry( keyId , days ) {
     return this.post( "/api/keys/" + encodeURIComponent( keyId ) + "/expiry" , { expires_in_days: days } );
   },
+  // Whether one of your own keys may make a login link for your account.
+  setKeySignIn( keyId , on ) {
+    return this.post( "/api/keys/" + encodeURIComponent( keyId ) + "/sign-in" , { may_sign_in: on } );
+  },
+  // Whether one of the owner's own admin keys may mint keys for other
+  // accounts (an outside admin tool such as ProjectPortal). Owner only.
+  setKeyMintKeys( keyId , on ) {
+    return this.post( "/api/keys/" + encodeURIComponent( keyId ) + "/mint-keys" , { may_mint_keys: on } );
+  },
   revokeKey( keyId )           { return this.post( "/api/keys/" + encodeURIComponent( keyId ) + "/revoke" ); },
   deleteKey( keyId )           { return this.post( "/api/keys/" + encodeURIComponent( keyId ) + "/delete" ); },
   restoreKey( keyId )          { return this.post( "/api/keys/" + encodeURIComponent( keyId ) + "/restore" ); },
-  listAllKeys( offset )        { return this.request( "/api/admin/keys" + this.query( { offset: offset } ) ); },
+  listAllKeys( offset , params ) { return this.request( "/api/admin/keys" + this.query( { offset: offset , ...params } ) ); },
   createKeyFor( userId , name , role , expiresInDays ) {
     return this.post( "/api/admin/keys" , { user_id: userId , name: name , role: role , expires_in_days: expiresInDays } );
   },
@@ -192,6 +246,47 @@ const Api = {
   deleteAnyKey( keyId )        { return this.post( "/api/admin/keys/" + encodeURIComponent( keyId ) + "/delete" ); },
   restoreAnyKey( keyId )       { return this.post( "/api/admin/keys/" + encodeURIComponent( keyId ) + "/restore" ); },
 
+  // The owner's Instances screen (spec 14-instances.md): the control
+  // session's alone, a 404 to anyone else.
+  instances()                  { return this.request( "/api/owner/instances" ); },
+  ownerStorage()               { return this.request( "/api/owner/storage" ); },
+  createInstance( name , adminName ) {
+    return this.post( "/api/owner/instances" , adminName ? { name: name , admin_name: adminName } : { name: name } );
+  },
+  instancePath( iid , verb )   { return "/api/owner/instances/" + encodeURIComponent( iid ) + "/" + verb; },
+  renameInstance( iid , name ) { return this.post( this.instancePath( iid , "rename" ) , { name: name } ); },
+  setInstanceLimits( iid , limits ) { return this.post( this.instancePath( iid , "limits" ) , limits ); },
+  setInstanceOverrides( iid , overrides ) { return this.post( this.instancePath( iid , "auth-overrides" ) , overrides ); },
+  instanceAccounts( iid )      { return this.request( this.instancePath( iid , "accounts" ) ); },
+  setInstanceAdmin( iid , userId , on ) { return this.post( this.instancePath( iid , "admins" ) , { user_id: userId , on: on } ); },
+  archiveInstance( iid )       { return this.post( this.instancePath( iid , "archive" ) ); },
+  restoreInstance( iid )       { return this.post( this.instancePath( iid , "restore" ) ); },
+  enterInstance( iid )         { return this.post( this.instancePath( iid , "enter" ) ); },
+  backToControl()              { return this.post( "/api/owner/control" ); },
+  endLegacyCredentials()       { return this.post( "/api/owner/instances/legacy-credentials/end" ); },
+  // The export is a file, not JSON: a refusal still is.
+  async exportInstance( iid , includeKey ) {
+    const response = await fetch( this.instancePath( iid , "export" ) , {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify( { include_key: includeKey , csrf_token: this.csrfToken } ),
+    } );
+    if ( !response.ok ) {
+      let payload = {};
+      try {
+        payload = await response.json();
+      } catch ( parseError ) { /* no body to read */ }
+      const error = new Error( this.failureText( payload , response ) );
+      error.status = response.status;
+      throw error;
+    }
+    return response.blob();
+  },
+
+  // The one stream a page keeps open to hear what changed (changes.js).
+  changesPath( topics )        { return "/api/changes" + this.query( { topics: topics } ); },
+
   // The activity log (owner only; the server answers anyone else with 404).
   // q is the search box as typed; the server parses it.
   logDays( query ) {
@@ -204,11 +299,14 @@ const Api = {
   logDownloadPath( date )      { return "/api/owner/logs/days/" + encodeURIComponent( date ) + "/download"; },
   deleteLogDay( date )         { return this.post( "/api/owner/logs/days/" + encodeURIComponent( date ) + "/delete" ); },
   pruneLogs()                  { return this.post( "/api/owner/logs/prune" ); },
+  ipNames()                    { return this.request( "/api/owner/logs/ip-names" ); },
+  setIpName( target , name )   { return this.post( "/api/owner/logs/ip-names" , { target: target , name: name } ); },
+  deleteIpName( target )       { return this.post( "/api/owner/logs/ip-names/delete" , { target: target } ); },
 
   // Files. A piece's body is the file's own bytes, so unlike every other POST
   // its CSRF token goes in a header.
-  files( offset )              { return this.request( "/api/files" + this.query( { offset: offset } ) ); },
-  allFiles( offset )           { return this.request( "/api/admin/files" + this.query( { offset: offset } ) ); },
+  files( offset , params )     { return this.request( "/api/files" + this.query( { offset: offset , ...params } ) ); },
+  allFiles( offset , params )  { return this.request( "/api/admin/files" + this.query( { offset: offset , ...params } ) ); },
   storage()                    { return this.request( "/api/account/storage" ); },
   allStorage()                 { return this.request( "/api/admin/storage" ); },
   createFile( name , size , type ) { return this.post( "/api/files" , { name: name , size: size , type: type } ); },
@@ -234,7 +332,7 @@ const Api = {
   anyFileDownloadPath( id )    { return "/api/admin/files/" + encodeURIComponent( id ) + "/download"; },
 
   // Webhooks (owner only). A test is queued, not sent, by the time this answers.
-  webhooks( offset )           { return this.request( "/api/owner/webhooks" + this.query( { offset: offset } ) ); },
+  webhooks( offset , params )  { return this.request( "/api/owner/webhooks" + this.query( { offset: offset , ...params } ) ); },
   webhookEvents()              { return this.request( "/api/owner/webhooks/events" ); },
   createWebhook( name , url , events ) {
     return this.post( "/api/owner/webhooks" , { name: name , url: url , events: events } );
@@ -265,6 +363,9 @@ const Api = {
 
   // Where this account is signed in.
   sessions( offset )           { return this.request( "/api/account/sessions" + this.query( { offset: offset } ) ); },
+  labelSession( sessionId , label , expect ) {
+    return this.post( "/api/account/sessions/" + encodeURIComponent( sessionId ) + "/label" , { label: label , expect: expect } );
+  },
   revokeSession( sessionId )   { return this.post( "/api/account/sessions/" + encodeURIComponent( sessionId ) + "/revoke" ); },
   revokeOtherSessions()        { return this.post( "/api/account/sessions/revoke-others" ); },
 

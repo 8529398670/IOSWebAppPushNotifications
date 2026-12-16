@@ -30,7 +30,7 @@ const (
 
 // InviteLink is one link for a whole group -- posted in a group chat, say.
 // Each person who opens it types their name. A new name becomes a new
-// account (always role user), up to MaxUses of them. A name close to one
+// account with the link's Role (user, or viewer), up to MaxUses of them. A name close to one
 // that already joined through this link is offered back ("did you
 // mean...?"), which is how the same person signs in on their next device.
 //
@@ -56,8 +56,29 @@ type InviteLink struct {
 	CreatedAt  time.Time  `json:"created_at"`
 	ExpiresAt  time.Time  `json:"expires_at"`
 	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+	// MintedByKey is the API key that made this link, empty when a person
+	// did. Revoking or deleting that key switches the link off (see
+	// VoidLinksMintedByKeyTx).
+	MintedByKey string `json:"minted_by_key,omitempty"`
+	// Role is what each account that joins through the link gets: user or
+	// viewer, never admin. Empty, from before the field, reads as user
+	// (JoinRole).
+	Role string `json:"role,omitempty"`
 	// Set by DeleteInviteLink; restorable for RestoreWindow, like a key.
 	SoftDelete
+}
+
+// JoinRole is the role an account joining through the link gets.
+func ( link *InviteLink ) JoinRole() ( result string ) {
+	result = RoleUser
+	if link.Role == RoleViewer { result = RoleViewer }
+	return
+}
+
+// ValidInviteRole is a role an invite link may hand out: user or viewer.
+func ValidInviteRole( role string ) ( result bool ) {
+	result = role == RoleUser || role == RoleViewer
+	return
 }
 
 func ( link *InviteLink ) Remaining() ( result int ) {
@@ -105,8 +126,17 @@ func ValidInviteLimits( max_uses int , days *int ) ( result bool ) {
 }
 
 // IssueInviteLink returns the raw credential exactly once, like a login
-// link: only its hash is stored.
-func IssueInviteLink( store *db.Store , label string , max_uses int , ttl time.Duration , created_by uint64 ) ( credential string , link *InviteLink , err error ) {
+// link: only its hash is stored. minted_by_key is the id of the API key
+// asking, or empty.
+func IssueInviteLink( store *db.Store , label string , max_uses int , ttl time.Duration , created_by uint64 , minted_by_key string ) ( credential string , link *InviteLink , err error ) {
+	credential , link , err = IssueInviteLinkRole( store , label , max_uses , ttl , created_by , minted_by_key , RoleUser )
+	return
+}
+
+// IssueInviteLinkRole is IssueInviteLink for a link whose people join as
+// role: user or viewer (anything else is user).
+func IssueInviteLinkRole( store *db.Store , label string , max_uses int , ttl time.Duration , created_by uint64 , minted_by_key string , role string ) ( credential string , link *InviteLink , err error ) {
+	if ValidInviteRole( role ) == false { role = RoleUser }
 	id := encryption.GenerateURLToken( 12 )
 	secret := encryption.GenerateURLToken( 24 )
 	now := time.Now().UTC()
@@ -119,12 +149,14 @@ func IssueInviteLink( store *db.Store , label string , max_uses int , ttl time.D
 		CreatedBy:  created_by,
 		CreatedAt:  now,
 		ExpiresAt:  now.Add( ttl ),
+		MintedByKey: minted_by_key,
+		Role:       role,
 	}
 	if err = store.Put( db.BucketInviteLinks , []byte( id ) , link ); err != nil {
 		link = nil
 		return
 	}
-	credential = id + "." + secret
+	credential = joinCredential( store , id , secret )
 	return
 }
 
@@ -142,7 +174,7 @@ func IssueInviteLinkAs( store *db.Store , created_by uint64 , label string , max
 		err = ErrInviteNotAdmin
 		return
 	}
-	credential , link , err = IssueInviteLink( store , label , max_uses , time.Duration( days )*24*time.Hour , created_by )
+	credential , link , err = IssueInviteLink( store , label , max_uses , time.Duration( days )*24*time.Hour , created_by , "" )
 	return
 }
 
@@ -153,7 +185,7 @@ func IssueInviteLinkAs( store *db.Store , created_by uint64 , label string , max
 // is disabled, deleted, or made a plain user, the links they made stop
 // working too.
 func LoadInviteLink( store *db.Store , credential string ) ( link *InviteLink , err error ) {
-	id , secret , ok := splitInviteCredential( credential )
+	id , secret , ok := splitInviteCredential( store , credential )
 	link = &InviteLink{}
 	creator := &User{}
 	if ok == false ||
@@ -168,7 +200,7 @@ func LoadInviteLink( store *db.Store , credential string ) ( link *InviteLink , 
 // loadInviteLinkTx is LoadInviteLink inside the caller's write transaction,
 // so the checks and whatever the link is used for land together.
 func loadInviteLinkTx( tx *db.Tx , credential string ) ( link *InviteLink , err error ) {
-	id , secret , ok := splitInviteCredential( credential )
+	id , secret , ok := splitInviteCredential( tx.Store() , credential )
 	link = &InviteLink{}
 	creator := &User{}
 	if ok == false ||
@@ -180,8 +212,8 @@ func loadInviteLinkTx( tx *db.Tx , credential string ) ( link *InviteLink , err 
 	return
 }
 
-func splitInviteCredential( credential string ) ( id string , secret string , ok bool ) {
-	id , secret , ok = splitCredential( strings.Trim( strings.TrimSpace( credential ) , "/" ) )
+func splitInviteCredential( store *db.Store , credential string ) ( id string , secret string , ok bool ) {
+	id , secret , ok = splitCredential( store , strings.Trim( strings.TrimSpace( credential ) , "/" ) )
 	return
 }
 
@@ -204,10 +236,10 @@ func JoinInviteLink( store *db.Store , credential string , display_name string ,
 			tx_err = ErrInviteLinkFull
 			return
 		}
-		if user , tx_err = createUserTx( tx , display_name , RoleUser ); tx_err != nil { return }
+		if user , tx_err = createUserTx( tx , display_name , link.JoinRole() ); tx_err != nil { return }
 		link.Accounts = append( link.Accounts , user.ID )
 		if tx_err = tx.Put( db.BucketInviteLinks , []byte( link.ID ) , link ); tx_err != nil { return }
-		session_id , new_credential , session := newSession( user.ID , session_ttl )
+		session_id , new_credential , session := newSession( store , user.ID , session_ttl )
 		if tx_err = tx.Put( db.BucketSessions , []byte( session_id ) , session ); tx_err != nil { return }
 		session_credential = new_credential
 		return
@@ -310,6 +342,27 @@ func RevokeInviteLink( store *db.Store , link_id string ) ( err error ) {
 	return
 }
 
+// revokeInviteLinksMintedByKeyTx switches off, inside the caller's
+// transaction, every live invite link the given API key made.
+func revokeInviteLinksMintedByKeyTx( tx *db.Tx , key_id string ) ( switched_off int , err error ) {
+	minted := map[string]*InviteLink{}
+	err = tx.ForEach( db.BucketInviteLinks ,
+		func() any { return &InviteLink{} } ,
+		func( key []byte , item any ) bool {
+			link := item.( *InviteLink )
+			if link.MintedByKey == key_id && link.RevokedAt == nil { minted[ string( key ) ] = link }
+			return true
+		} )
+	if err != nil { return }
+	now := time.Now().UTC()
+	for id , link := range minted {
+		link.RevokedAt = &now
+		if err = tx.Put( db.BucketInviteLinks , []byte( id ) , link ); err != nil { return }
+		switched_off += 1
+	}
+	return
+}
+
 // RenameInviteLink changes a link's label, on a dead link too. People see it on
 // the join page. db.ErrNotFound when there is no such link or it is deleted.
 //
@@ -339,10 +392,14 @@ func RenameInviteLink( store *db.Store , link_id string , label string , expect 
 // already in (ErrInvitePlaces). db.ErrNotFound when there is no such link or it
 // is deleted.
 //
-// An expired link can be extended, which an API key cannot. A link owns the
-// accounts that joined through it, and it is how they sign back in on a new
-// device, so a replacement would lock them out.
-func SetInviteLinkLimits( store *db.Store , link_id string , max_uses int , ttl time.Duration ) ( link *InviteLink , err error ) {
+// An expired link can be extended. A link owns the accounts that joined
+// through it, and it is how they sign back in on a new device, so a
+// replacement would lock them out.
+//
+// minted_by_key is the id of the API key asking, or empty. A key that widens
+// a link takes it over: revoking that key switches the link off, the same as
+// one it made.
+func SetInviteLinkLimits( store *db.Store , link_id string , max_uses int , ttl time.Duration , minted_by_key string ) ( link *InviteLink , err error ) {
 	err = store.UpdateValue( db.BucketInviteLinks , []byte( link_id ) ,
 		func() any { return &InviteLink{} } ,
 		func( item any ) ( mutate_err error ) {
@@ -357,6 +414,7 @@ func SetInviteLinkLimits( store *db.Store , link_id string , max_uses int , ttl 
 			}
 			stored.MaxUses = max_uses
 			if ttl > 0 { stored.ExpiresAt = time.Now().UTC().Add( ttl ) }
+			if minted_by_key != "" { stored.MintedByKey = minted_by_key }
 			link = stored
 			return
 		} )
@@ -369,7 +427,8 @@ func SetInviteLinkLimits( store *db.Store , link_id string , max_uses int , ttl 
 // device. Anyone still holding the link can use it again, so the caller asks
 // first. It does nothing for a link that has expired or whose maker has lost
 // their rights. db.ErrNotFound when there is no such link or it is deleted.
-func SwitchOnInviteLink( store *db.Store , link_id string ) ( link *InviteLink , err error ) {
+// A key that switches a link on takes it over, as in SetInviteLinkLimits.
+func SwitchOnInviteLink( store *db.Store , link_id string , minted_by_key string ) ( link *InviteLink , err error ) {
 	err = store.UpdateValue( db.BucketInviteLinks , []byte( link_id ) ,
 		func() any { return &InviteLink{} } ,
 		func( item any ) ( mutate_err error ) {
@@ -379,6 +438,7 @@ func SwitchOnInviteLink( store *db.Store , link_id string ) ( link *InviteLink ,
 				return
 			}
 			stored.RevokedAt = nil
+			if minted_by_key != "" { stored.MintedByKey = minted_by_key }
 			link = stored
 			return
 		} )
@@ -408,13 +468,17 @@ func DeleteInviteLink( store *db.Store , link_id string , actor_id uint64 ) ( er
 
 // RestoreInviteLink undoes DeleteInviteLink, or returns ErrRestoreGone,
 // ErrRestoreForbidden or ErrRestoreExpired. Only admins reach it today, so
-// in practice any admin may restore any link.
-func RestoreInviteLink( store *db.Store , link_id string , actor_id uint64 , actor_is_admin bool ) ( link *InviteLink , err error ) {
+// in practice any admin may restore any link the owner did not delete. A key that restores a link
+// takes it over, as in SetInviteLinkLimits.
+func RestoreInviteLink( store *db.Store , link_id string , actor_id uint64 , actor_is_admin bool , minted_by_key string ) ( link *InviteLink , err error ) {
+	owner_id , err := OwnerID( store )
+	if err != nil { return }
 	err = store.UpdateValue( db.BucketInviteLinks , []byte( link_id ) ,
 		func() any { return &InviteLink{} } ,
 		func( item any ) ( mutate_err error ) {
 			link = item.( *InviteLink )
-			mutate_err = link.unmarkDeleted( actor_id , actor_is_admin )
+			mutate_err = link.unmarkDeleted( actor_id , actor_is_admin , owner_id )
+			if mutate_err == nil && minted_by_key != "" { link.MintedByKey = minted_by_key }
 			return
 		} )
 	if errors.Is( err , db.ErrNotFound ) { err = ErrRestoreGone }

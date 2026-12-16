@@ -2,7 +2,6 @@ package routes
 
 import (
 	errors "errors"
-	strings "strings"
 
 	fiber "github.com/gofiber/fiber/v3"
 
@@ -11,181 +10,216 @@ import (
 	security "ipb/server/security"
 )
 
+// groupIDPath is the group a route under /api/groups/{group_id} acts on.
+type groupIDPath struct {
+	GroupID string `json:"group_id" path:"group_id" jsonschema_description:"The group's id, from GET /api/groups."`
+}
+
 func canManageGroup( group *models.PushGroup , actor *security.Actor ) ( result bool ) {
 	result = group.OwnerID == actor.User.ID || actor.IsAdmin()
 	return
 }
 
-func groupRow( group *models.PushGroup , actor *security.Actor , names map[uint64]string ) ( row fiber.Map ) {
-	members := []fiber.Map{}
+type groupMember struct {
+	ID          uint64 `json:"id"`
+	DisplayName string `json:"display_name"`
+}
+
+type groupRow struct {
+	ID        string        `json:"id"`
+	Name      string        `json:"name"`
+	Key       string        `json:"key" jsonschema_description:"What a send's user field takes to reach everyone in it. It cannot send by itself."`
+	OwnerName string        `json:"owner_name"`
+	Members   []groupMember `json:"members"`
+	IsMember  bool          `json:"is_member"`
+	CanManage bool          `json:"can_manage"`
+}
+
+func ( groupRow ) APIName() ( name string ) { name = "Group"; return }
+
+func newGroupRow( group *models.PushGroup , actor *security.Actor , names map[uint64]string ) ( row groupRow ) {
+	members := []groupMember{}
 	for _ , member := range group.Members {
-		members = append( members , fiber.Map{ "id": member , "display_name": names[ member ] } )
+		members = append( members , groupMember{ ID: member , DisplayName: names[ member ] } )
 	}
-	row = fiber.Map{
-		"id":         group.ID,
-		"name":       group.Name,
-		"key":        group.Key,
-		"owner_name": names[ group.OwnerID ],
-		"members":    members,
-		"is_member":  group.HasMember( actor.User.ID ),
-		"can_manage": canManageGroup( group , actor ),
+	row = groupRow{
+		ID:        group.ID,
+		Name:      group.Name,
+		Key:       group.Key,
+		OwnerName: names[ group.OwnerID ],
+		Members:   members,
+		IsMember:  group.HasMember( actor.User.ID ),
+		CanManage: canManageGroup( group , actor ),
 	}
 	return
 }
 
-// ListGroups is the groups this person made or is in; an admin sees them all.
-func ( handlers *Handlers ) ListGroups( c fiber.Ctx ) ( err error ) {
+type listGroupsRequest struct {
+	Page
+	Q string `json:"q,omitempty" query:"q" jsonschema_description:"Keep groups whose name or owner contains this, in any case."`
+}
+
+type groupsReply struct {
+	Groups []groupRow `json:"groups"`
+	Paged
+}
+
+// @route("GET /api/groups", summary="Groups",
+//     tag="Groups",
+//     description="The groups you made or are in, by name, a page at a time; an admin sees them all.",
+//     mcp="groups_list", read_only=True,
+// )
+func ( handlers *Handlers ) listGroups( c fiber.Ctx , in *listGroupsRequest ) ( reply *groupsReply , err error ) {
 	actor := security.ActorFrom( c )
-	groups , list_err := models.ListPushGroups( handlers.Store )
-	if list_err != nil {
-		err = serverError( c , list_err )
-		return
-	}
-	names , names_err := handlers.userNames()
-	if names_err != nil {
-		err = serverError( c , names_err )
-		return
-	}
-	rows := []fiber.Map{}
+	groups , err := models.ListPushGroups( handlers.store( c ) )
+	if err != nil { return }
+	names , err := handlers.userNames( c )
+	if err != nil { return }
+	rows := []groupRow{}
 	for _ , group := range groups {
 		if canManageGroup( group , actor ) || group.HasMember( actor.User.ID ) {
-			rows = append( rows , groupRow( group , actor , names ) )
+			rows = append( rows , newGroupRow( group , actor , names ) )
 		}
 	}
-	err = sendPage( c , "groups" , rows )
+	reply = &groupsReply{}
+	reply.Groups , reply.Paged = cutPage( matchRows( rows , in.Q , "name" , "owner_name" ) , in.Page )
 	return
 }
 
-type groupRequest struct {
-	Name      string   `json:"name"`
-	Members   []uint64 `json:"members"`
-	CSRFToken string   `json:"csrf_token"`
+type groupBody struct {
+	Name    string   `json:"name"`
+	Members []uint64 `json:"members" jsonschema_description:"Account ids. One that is not an account here is left out."`
 }
 
-func ( handlers *Handlers ) CreateGroup( c fiber.Ctx ) ( err error ) {
-	var body groupRequest
-	if c.Bind().JSON( &body ) != nil {
-		err = badRequest( c , "malformed request body" )
-		return
+type createdGroupReply struct {
+	ID  string `json:"id"`
+	Key string `json:"key"`
+}
+
+// groupRefusal answers each way a group's change can be refused.
+func groupRefusal( cause error ) ( err error ) {
+	switch {
+	case errors.Is( cause , models.ErrPushGroupGone ):
+		err = refuse( fiber.StatusNotFound , "no such group" )
+	case errors.Is( cause , models.ErrPushGroupName ):
+		err = refuse( fiber.StatusBadRequest , cause.Error() )
+	default:
+		err = cause
 	}
-	if handlers.Guard.CheckCSRF( c , body.CSRFToken ) == false {
-		err = forbidden( c , "invalid csrf token" )
-		return
-	}
-	group , create_err := models.CreatePushGroup( handlers.Store , security.UserFrom( c ).ID , body.Name , body.Members )
-	if errors.Is( create_err , models.ErrPushGroupName ) {
-		err = badRequest( c , create_err.Error() )
-		return
-	}
+	return
+}
+
+// @route("POST /api/groups", summary="Make a group", tag="Groups", access=SESSION_ONLY)
+func ( handlers *Handlers ) createGroup( c fiber.Ctx , in *groupBody ) ( reply *createdGroupReply , err error ) {
+	group , create_err := models.CreatePushGroup( handlers.store( c ) , security.UserFrom( c ).ID , in.Name , in.Members )
 	if create_err != nil {
-		err = serverError( c , create_err )
+		err = groupRefusal( create_err )
 		return
 	}
 	handlers.audit( c , logs.KindAdmin , "group created" , fiber.Map{ "group_id": group.ID , "name": group.Name } )
-	err = c.JSON( fiber.Map{ "id": group.ID , "key": group.Key } )
+	reply = &createdGroupReply{ ID: group.ID , Key: group.Key }
 	return
 }
 
-// managedGroup loads the group in the URL for someone allowed to change it.
-func ( handlers *Handlers ) managedGroup( c fiber.Ctx ) ( group *models.PushGroup , err error ) {
-	found , get_err := models.GetPushGroup( handlers.Store , strings.Clone( c.Params( "group_id" ) ) )
-	if errors.Is( get_err , models.ErrPushGroupGone ) {
-		err = notFound( c , "no such group" )
-		return
-	}
+// managedGroup loads a group for someone allowed to change it. Someone else gets
+// the same 404 as a group that is not there.
+func ( handlers *Handlers ) managedGroup( c fiber.Ctx , group_id string ) ( group *models.PushGroup , err error ) {
+	found , get_err := models.GetPushGroup( handlers.store( c ) , group_id )
 	if get_err != nil {
-		err = serverError( c , get_err )
+		err = groupRefusal( get_err )
 		return
 	}
 	if canManageGroup( found , security.ActorFrom( c ) ) == false {
-		err = notFound( c , "no such group" )
+		err = groupRefusal( models.ErrPushGroupGone )
 		return
 	}
 	group = found
 	return
 }
 
-func ( handlers *Handlers ) UpdateGroup( c fiber.Ctx ) ( err error ) {
-	var body groupRequest
-	if c.Bind().JSON( &body ) != nil {
-		err = badRequest( c , "malformed request body" )
-		return
-	}
-	if handlers.Guard.CheckCSRF( c , body.CSRFToken ) == false {
-		err = forbidden( c , "invalid csrf token" )
-		return
-	}
-	group , err := handlers.managedGroup( c )
-	if group == nil { return }
-	update_err := models.UpdatePushGroup( handlers.Store , group.ID , body.Name , body.Members )
-	if errors.Is( update_err , models.ErrPushGroupName ) {
-		err = badRequest( c , update_err.Error() )
-		return
-	}
-	if update_err != nil {
-		err = serverError( c , update_err )
+type updateGroupRequest struct {
+	groupIDPath
+	groupBody
+}
+
+// @route("POST /api/groups/{group_id}/update", summary="Change a group's name and members",
+//     tag="Groups", access=SESSION_ONLY,
+// )
+func ( handlers *Handlers ) updateGroup( c fiber.Ctx , in *updateGroupRequest ) ( reply *okReply , err error ) {
+	group , err := handlers.managedGroup( c , in.GroupID )
+	if err != nil { return }
+	if update_err := models.UpdatePushGroup( handlers.store( c ) , group.ID , in.Name , in.Members ); update_err != nil {
+		err = groupRefusal( update_err )
 		return
 	}
 	handlers.audit( c , logs.KindAdmin , "group changed" , fiber.Map{ "group_id": group.ID } )
-	err = c.JSON( fiber.Map{ "ok": true } )
+	reply = &okReply{ Ok: true }
 	return
 }
 
-// LeaveGroup needs no say-so from whoever made the group.
-func ( handlers *Handlers ) LeaveGroup( c fiber.Ctx ) ( err error ) {
-	ok , err := handlers.checkedCSRF( c )
-	if ok == false { return }
-	leave_err := models.LeavePushGroup( handlers.Store , strings.Clone( c.Params( "group_id" ) ) , security.UserFrom( c ).ID )
-	if errors.Is( leave_err , models.ErrPushGroupGone ) {
-		err = notFound( c , "no such group" )
+// leaveGroup needs no say-so from whoever made the group.
+//
+// @route("POST /api/groups/{group_id}/leave", summary="Leave a group",
+//     tag="Groups", access=SESSION_ONLY,
+// )
+func ( handlers *Handlers ) leaveGroup( c fiber.Ctx , in *groupIDPath ) ( reply *okReply , err error ) {
+	if leave_err := models.LeavePushGroup( handlers.store( c ) , in.GroupID , security.UserFrom( c ).ID ); leave_err != nil {
+		err = groupRefusal( leave_err )
 		return
 	}
-	if leave_err != nil {
-		err = serverError( c , leave_err )
-		return
-	}
-	err = c.JSON( fiber.Map{ "ok": true } )
+	reply = &okReply{ Ok: true }
 	return
 }
 
-func ( handlers *Handlers ) RotateGroupKey( c fiber.Ctx ) ( err error ) {
-	ok , err := handlers.checkedCSRF( c )
-	if ok == false { return }
-	group , err := handlers.managedGroup( c )
-	if group == nil { return }
-	key , rotate_err := models.RotatePushGroupKey( handlers.Store , group.ID )
+type groupKeyReply struct {
+	Key string `json:"key"`
+}
+
+// @route("POST /api/groups/{group_id}/rotate-key", summary="Replace a group's key",
+//     tag="Groups", access=SESSION_ONLY,
+//     description="The old key stops working at once.",
+// )
+func ( handlers *Handlers ) rotateGroupKey( c fiber.Ctx , in *groupIDPath ) ( reply *groupKeyReply , err error ) {
+	group , err := handlers.managedGroup( c , in.GroupID )
+	if err != nil { return }
+	key , rotate_err := models.RotatePushGroupKey( handlers.store( c ) , group.ID )
 	if rotate_err != nil {
-		err = serverError( c , rotate_err )
+		err = groupRefusal( rotate_err )
 		return
 	}
 	handlers.audit( c , logs.KindAdmin , "group key rotated" , fiber.Map{ "group_id": group.ID } )
-	err = c.JSON( fiber.Map{ "key": key } )
+	reply = &groupKeyReply{ Key: key }
 	return
 }
 
-func ( handlers *Handlers ) DeleteGroup( c fiber.Ctx ) ( err error ) {
-	ok , err := handlers.checkedCSRF( c )
-	if ok == false { return }
-	group , err := handlers.managedGroup( c )
-	if group == nil { return }
-	if delete_err := models.DeletePushGroup( handlers.Store , group.ID , security.UserFrom( c ).ID ); delete_err != nil {
-		err = serverError( c , delete_err )
+// @route("POST /api/groups/{group_id}/delete", summary="Delete a group",
+//     tag="Groups", access=SESSION_ONLY,
+// )
+func ( handlers *Handlers ) deleteGroup( c fiber.Ctx , in *groupIDPath ) ( reply *okReply , err error ) {
+	group , err := handlers.managedGroup( c , in.GroupID )
+	if err != nil { return }
+	if delete_err := models.DeletePushGroup( handlers.store( c ) , group.ID , security.UserFrom( c ).ID ); delete_err != nil {
+		err = groupRefusal( delete_err )
 		return
 	}
 	handlers.audit( c , logs.KindAdmin , "group deleted" , fiber.Map{ "group_id": group.ID } )
-	err = c.JSON( fiber.Map{ "ok": true } )
+	reply = &okReply{ Ok: true }
 	return
 }
 
-func ( handlers *Handlers ) RestoreGroup( c fiber.Ctx ) ( err error ) {
-	ok , err := handlers.checkedCSRF( c )
-	if ok == false { return }
+// @route("POST /api/groups/{group_id}/restore", summary="Bring back a deleted group",
+//     tag="Groups", access=SESSION_ONLY, errors=(409,),
+// )
+func ( handlers *Handlers ) restoreGroup( c fiber.Ctx , in *groupIDPath ) ( reply *okReply , err error ) {
 	actor := security.ActorFrom( c )
-	restore_err := models.RestorePushGroup( handlers.Store , strings.Clone( c.Params( "group_id" ) ) , actor.User.ID , actor.IsAdmin() )
-	if restore_err != nil {
-		err = restoreRefused( c , restore_err )
-		return
+	restore_err := models.RestorePushGroup( handlers.store( c ) , in.GroupID , actor.User.ID , actor.IsAdmin() )
+	switch {
+	case errors.Is( restore_err , models.ErrPushGroupGone ):
+		err = groupRefusal( restore_err )
+	case restore_err != nil:
+		err = restoreRefusal( restore_err )
+	default:
+		reply = &okReply{ Ok: true }
 	}
-	err = c.JSON( fiber.Map{ "ok": true } )
 	return
 }

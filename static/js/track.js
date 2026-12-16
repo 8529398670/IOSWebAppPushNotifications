@@ -27,7 +27,8 @@ const Track = {
   // app.js calls this once it knows who is signed in. Signed out, or with
   // logs switched off in config.yaml, every other method is a no-op.
   init( me ) {
-    if ( !me.logs_enabled ) return;
+    // A view link's session changes nothing, its page events included.
+    if ( !me.logs_enabled || me.viewing ) return;
     this.enabled = true;
     this.clicks = Boolean( me.logs_ui_clicks );
     // One id per tab, so two tabs of the same person read apart in the log.
@@ -118,10 +119,10 @@ const Track = {
     const control = event.target.closest( "button, a, summary, [role=button], input[type=checkbox], input[type=radio]" );
     if ( !control || this.skipped( control ) ) return;
     const detail = {};
-    // A hash link says where it goes; any other href is left out, since a
-    // login or invite link is a credential.
+    // A link to a screen says where it goes; any other href is left out,
+    // since a login or invite link is a credential.
     const href = control.getAttribute( "href" );
-    if ( href && href.charAt( 0 ) === "#" ) detail.href = href;
+    if ( href && typeof Nav !== "undefined" && Nav.find( Nav.clean( href ) ) ) detail.href = href;
     const where = control.closest( "tr" ) ? "row" : "";
     if ( where ) detail.in = where;
     this.event( "click" , { target: this.label( control ) , detail: detail } );

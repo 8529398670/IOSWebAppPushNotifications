@@ -158,7 +158,7 @@ func TestOverTheCapIsRefused( t *testing.T ) {
 
 func TestPublishNeverBlocksOnASlowClient( t *testing.T ) {
 	hub := NewHub( 1 )
-	joined , err := hub.subscribe()
+	joined , err := hub.subscribe( nil )
 	if err != nil { t.Fatal( err ) }
 	finished := make( chan struct{} )
 	go func() {
@@ -185,7 +185,7 @@ func TestCloseEndsStreamsAndRefusesNewOnes( t *testing.T ) {
 	hub.Close()
 	readsToTheEnd( t , reader , 2 * time.Second )
 	waitFor( t , func() bool { return hub.Clients() == 0 } )
-	if _ , err := hub.subscribe(); err == nil {
+	if _ , err := hub.subscribe( nil ); err == nil {
 		t.Fatal( "a closed hub took a client" )
 	}
 	hub.Publish( "changed" , "1" )
@@ -234,4 +234,46 @@ func TestStreamOutlivesTheWriteTimeout( t *testing.T ) {
 	time.Sleep( 1200 * time.Millisecond )
 	hub.Publish( "changed" , "after-the-timeout" )
 	readUntil( t , reader , "after-the-timeout" , 2 * time.Second )
+}
+
+func TestAcceptKeepsOutWhatAClientDidNotAskFor( t *testing.T ) {
+	hub := NewHub( 1 )
+	joined , err := hub.subscribe( func( event string , data string ) bool { return data == "jobs" } )
+	if err != nil { t.Fatal( err ) }
+	hub.Publish( "change" , "files" )
+	hub.Publish( "change" , "jobs" )
+	if len( joined.queue ) != 1 {
+		t.Fatalf( "queue holds %d" , len( joined.queue ) )
+	}
+	if frame := <-joined.queue; frame != Format( "change" , "jobs" ) {
+		t.Fatalf( "got %q" , frame )
+	}
+}
+
+func TestADroppedEventIsMadeUpWithChanged( t *testing.T ) {
+	hub := NewHub( 1 )
+	joined , err := hub.subscribe( nil )
+	if err != nil { t.Fatal( err ) }
+	for count := 0; count < queueSize + 1; count += 1 {
+		hub.Publish( "change" , fmt.Sprint( count ) )
+	}
+	if joined.missed.Load() == false {
+		t.Fatal( "a dropped event was not noted" )
+	}
+}
+
+func TestTheStreamSaysChangedAfterADrop( t *testing.T ) {
+	hub := NewHub( 1 )
+	running := serve( t , fiber.Config{} , hub , nil )
+	_ , reader := running.open( t )
+	readUntil( t , reader , "retry" , 2 * time.Second )
+	waitFor( t , func() bool { return hub.Clients() == 1 } )
+	var joined *client
+	hub.lock.Lock()
+	for connected := range hub.clients { joined = connected }
+	hub.lock.Unlock()
+	joined.missed.Store( true )
+	hub.Publish( "change" , "last" )
+	readUntil( t , reader , "data: last" , 2 * time.Second )
+	readUntil( t , reader , "event: changed" , 2 * time.Second )
 }

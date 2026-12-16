@@ -9,6 +9,7 @@ import (
 
 	fiber "github.com/gofiber/fiber/v3"
 
+	apidoc "ipb/server/apidoc"
 	models "ipb/server/models"
 )
 
@@ -40,9 +41,18 @@ type sendRequest struct {
 	Expire   int    `json:"expire" form:"expire"`
 }
 
-// sendRefused answers in the shape Pushover's clients read.
-func sendRefused( c fiber.Ctx , message string ) ( err error ) {
-	err = c.Status( fiber.StatusBadRequest ).JSON( fiber.Map{ "status": 0 , "errors": []string{ message } } )
+// sendReply is the shape Pushover's clients read.
+type sendReply struct {
+	Status  int    `json:"status" jsonschema_description:"Always 1. A refusal has 0, and errors says why."`
+	Request string `json:"request" jsonschema_description:"An id for this send."`
+}
+
+func ( sendReply ) APIName() ( name string ) { name = "MessageSent"; return }
+
+// sendRefused is this app's usual refusal with the fields Pushover's clients
+// read added.
+func sendRefused( message string ) ( err error ) {
+	err = refuse( fiber.StatusBadRequest , message , fiber.Map{ "status": 0 , "errors": []string{ message } } )
 	return
 }
 
@@ -102,45 +112,76 @@ func ( body *sendRequest ) outgoing() ( message models.OutgoingMessage , refusal
 	return
 }
 
-// SendMessage is the notification API. Holding an app token and a user or group
+// sendMessage is the notification API. Holding an app token and a user or group
 // key is the whole permission, so it takes no session and no CSRF token: nothing
 // about the request is ambient, and a forged one has neither to send.
-func ( handlers *Handlers ) SendMessage( c fiber.Ctx ) ( err error ) {
+//
+// The token names the instance the message is sent in, and the user or group key
+// is looked up there and nowhere else. A token naming an instance that is not
+// there gets the same answer as a wrong one.
+//
+// The body is read here rather than declared, because it may be a form, and a
+// field this server does not know is ignored instead of refused.
+//
+// @route("POST /api/v1/messages", summary="Send a notification",
+//     tag="Send", access=PUBLIC, body_type="application/json", errors=(400,),
+//     description="Needs no sign-in: token is an app's token (or send it as Authorization: Bearer) and "
+//         "user is a user key or a group key. JSON or a form, with Pushover's field names: token, user, "
+//         "message (required, up to 1024 characters), title (250), url (512), url_title (100), priority "
+//         "(-2 to 2), ttl (seconds), and for priority 2 retry and expire (seconds). Other fields are "
+//         "ignored. A refusal also carries status 0 and errors, a list of one.",
+// )
+func ( handlers *Handlers ) sendMessage( c fiber.Ctx , in *apidoc.None ) ( reply *sendReply , err error ) {
 	var body sendRequest
 	if c.Bind().Body( &body ) != nil {
-		err = sendRefused( c , "malformed request body" )
+		err = sendRefused( "malformed request body" )
 		return
 	}
 	token := strings.TrimSpace( body.Token )
 	if token == "" { token = bearerToken( c ) }
 
-	app , auth_err := models.AuthenticateAppToken( handlers.Store , token )
-	if auth_err != nil {
-		err = sendRefused( c , models.ErrAppToken.Error() )
+	store , bind_err := handlers.Guard.Bind( c , token )
+	if bind_err != nil {
+		err = sendRefused( models.ErrAppToken.Error() )
 		return
 	}
-	user_ids , recipient_err := models.ResolveRecipient( handlers.Store , strings.TrimSpace( body.User ) )
+	app , auth_err := models.AuthenticateAppToken( store , token )
+	if auth_err != nil {
+		err = sendRefused( models.ErrAppToken.Error() )
+		return
+	}
+	handlers.Guard.NoteLegacy( "key" , token )
+
+	user_ids , recipient_err := models.ResolveRecipient( store , strings.TrimSpace( body.User ) )
 	if errors.Is( recipient_err , models.ErrRecipient ) {
-		err = sendRefused( c , recipient_err.Error() )
+		err = sendRefused( recipient_err.Error() )
 		return
 	}
 	if recipient_err != nil {
-		err = serverError( c , recipient_err )
+		err = recipient_err
 		return
 	}
 	message , refusal := body.outgoing()
 	if refusal != "" {
-		err = sendRefused( c , refusal )
+		err = sendRefused( refusal )
 		return
 	}
 
-	request_id , reached , enqueue_err := models.EnqueueMessage( handlers.Store , app , user_ids , message )
-	if enqueue_err != nil {
-		err = serverError( c , enqueue_err )
-		return
-	}
+	request_id , reached , err := models.EnqueueMessage( store , app , user_ids , message )
+	if err != nil { return }
 	if handlers.Push != nil { handlers.Push.Nudge() }
-	handlers.InboxStreams.Tell( reached )
-	err = c.JSON( fiber.Map{ "status": 1 , "request": request_id } )
+	handlers.tellInboxes( c , reached... )
+	reply = &sendReply{ Status: 1 , Request: request_id }
+	return
+}
+
+// sendMessageAsPushover is the same at the address Pushover's clients post to.
+//
+// @route("POST /1/messages.json", summary="Send a notification, at Pushover's address",
+//     tag="Send", access=PUBLIC, body_type="application/x-www-form-urlencoded", errors=(400,),
+//     description="The same as POST /api/v1/messages, for a script that only lets you change the host.",
+// )
+func ( handlers *Handlers ) sendMessageAsPushover( c fiber.Ctx , in *apidoc.None ) ( reply *sendReply , err error ) {
+	reply , err = handlers.sendMessage( c , in )
 	return
 }

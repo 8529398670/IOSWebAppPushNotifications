@@ -15,7 +15,10 @@ const Webhooks = {
     Dom.show( Dom.get( "webhooks-panel" ) , true );
     Dom.onSubmit( Dom.get( "create-webhook-form" ) , this.onCreate.bind( this ) );
     Dom.get( "copy-webhook-button" ).addEventListener( "click" , this.onCopy.bind( this ) );
+    Dom.get( "webhook-deliveries-close" ).addEventListener( "click" , () => this.closeDeliveries() );
     Dom.get( "webhook-all-events" ).addEventListener( "change" , this.syncEvents.bind( this ) );
+    Pager.sortable( "webhooks-table" , () => this.refresh() );
+    Pager.search( "webhooks-table" , "webhooks-search" , () => this.refresh() );
     try {
       const catalogue = await Api.webhookEvents();
       this.renderEvents( catalogue.events );
@@ -72,7 +75,7 @@ const Webhooks = {
     Dom.text( Dom.get( "webhook-secret-notice" ) , notice );
     Dom.text( Dom.get( "webhook-secret-value" ) , secret );
     Dom.show( box , true );
-    box.scrollIntoView( { block: "nearest" } );
+    Dom.reveal( box );
   },
 
   async onCopy() {
@@ -85,6 +88,10 @@ const Webhooks = {
       text: I18n.get( key ),
       on: { click: onClick },
     } );
+  },
+
+  eventsText( hook ) {
+    return hook.events.includes( "*" ) ? I18n.get( "webhooks.all_events" ) : hook.events.join( ", " );
   },
 
   // The name edits in place, with undo. It is the owner's text, and
@@ -152,7 +159,7 @@ const Webhooks = {
 
   async refresh() {
     const body = Dom.get( "webhooks-table" ).querySelector( "tbody" );
-    await Pager.load( "webhooks-table" , "webhooks" , ( offset ) => Api.webhooks( offset ) , ( hook ) => {
+    await Pager.load( "webhooks-table" , "webhooks" , ( offset ) => Api.webhooks( offset , Pager.params( "webhooks-table" ) ) , ( hook ) => {
       if ( this.open && this.open.id === hook.id ) this.nameDeliveries( hook );
       const edit = this.button( "webhooks.edit_button" , "secondary" , () => this.onEdit( hook ) );
       const rotate = this.button( "webhooks.rotate_button" , "secondary" , () => this.onRotate( hook ) );
@@ -190,12 +197,15 @@ const Webhooks = {
 
       body.appendChild( Dom.el( "tr" , { children: [
         Dom.el( "td" , { children: [ this.nameCell( hook ) ] } ),
-        Dom.el( "td" , { class: "text-break" , text: hook.url } ),
+        Dom.el( "td" , { class: "text-break" , children: [
+          Dom.el( "div" , { text: hook.url } ),
+          Dom.el( "div" , { class: "small text-body-secondary" , text: this.eventsText( hook ) } ),
+        ] } ),
         Dom.el( "td" , { children: [ hook.enabled
           ? Dom.badge( I18n.get( "webhooks.status_on" ) , "success" )
           : Dom.badge( I18n.get( "webhooks.status_off" ) , "secondary" ) ] } ),
         Dom.el( "td" , { children: [
-          Dom.el( "div" , { class: "row-actions" , children: [ edit , toggle , test , history , rotate , remove ] } ),
+          Dom.rowActions( hook.name , [ edit , history , toggle , test , rotate , remove ] ),
         ] } ),
       ] } ) );
     } );
@@ -220,6 +230,8 @@ const Webhooks = {
   },
 
   async showDeliveries( hook ) {
+    // Another endpoint's rows must not sit under this one's name while it loads.
+    if ( !this.open || this.open.id !== hook.id ) Pager.reset( "webhook-deliveries-table" );
     this.open = hook;
     this.nameDeliveries( hook );
     Dom.show( Dom.get( "webhook-deliveries" ) , true );
@@ -234,6 +246,7 @@ const Webhooks = {
         Dom.el( "td" , { children: delivery.status === "failed" ? [ this.resendButton( hook , delivery ) ] : [] } ),
       ] } ) );
     } );
+    Dom.reveal( Dom.get( "webhook-deliveries" ) );
   },
 
   // Once the receiver is fixed. The failed row stays, and a new one appears.

@@ -5,6 +5,7 @@ import (
 
 	fiber "github.com/gofiber/fiber/v3"
 
+	apidoc "ipb/server/apidoc"
 	middleware "ipb/server/middleware"
 	models "ipb/server/models"
 	security "ipb/server/security"
@@ -33,7 +34,9 @@ func ( handlers *Handlers ) Maintenance( c fiber.Ctx ) ( err error ) {
 		err = handlers.ErrorPages.Send( c , fiber.StatusServiceUnavailable , "" )
 		return
 	}
-	err = c.Status( fiber.StatusServiceUnavailable ).JSON( fiber.Map{ "error": "this app is in maintenance mode" , "maintenance": mode } )
+	body := apidoc.ErrorBody( fiber.StatusServiceUnavailable , "this app is in maintenance mode" , apidoc.CodeMaintenance )
+	body[ "maintenance" ] = mode
+	err = c.Status( fiber.StatusServiceUnavailable ).JSON( body )
 	return
 }
 
@@ -41,7 +44,7 @@ func ( handlers *Handlers ) Maintenance( c fiber.Ctx ) ( err error ) {
 func ( handlers *Handlers ) ownerSession( c fiber.Ctx ) ( result bool ) {
 	actor := security.ActorFrom( c )
 	if actor == nil || actor.Session == nil { return }
-	owner_id , err := models.OwnerID( handlers.Store )
+	owner_id , err := models.OwnerID( handlers.store( c ) )
 	result = err == nil && actor.User.ID == owner_id
 	return
 }

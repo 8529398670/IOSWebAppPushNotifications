@@ -1,6 +1,8 @@
 // Package stream is the helper for pushing live updates to a browser with
 // server-sent events: an EventSource on the page, a Hub here, and Publish
-// wherever something happens. See references/architecture.md for adding one.
+// wherever something happens. server/changes is built on it, and is what a
+// screen should use; the Logs screen's Live button uses it directly. See
+// references/architecture.md.
 //
 // A stream outlives everything a normal request can rely on, so four things
 // are handled here once rather than by each route:
@@ -23,6 +25,7 @@ import (
 	net "net"
 	strings "strings"
 	sync "sync"
+	atomic "sync/atomic"
 	time "time"
 
 	fiber "github.com/gofiber/fiber/v3"
@@ -40,8 +43,9 @@ var (
 )
 
 // queueSize is how many events can wait for one slow client. Past that its
-// events are dropped: one client must never hold up the rest, and the events
-// here say "look again", not what changed, so losing some loses nothing.
+// events are dropped: one client must never hold up the rest. The events here
+// say "look again", not what changed, and a client that lost any gets a
+// "changed" once its queue empties, so losing some loses nothing.
 const queueSize = 16
 
 // retryFrame tells the browser how long to wait before reconnecting.
@@ -71,6 +75,11 @@ func Format( event string , data string ) ( frame string ) {
 type client struct {
 	queue chan string
 	gone  chan struct{}
+	// accept, when set, is asked about each event: false and this client
+	// never hears it. It runs under the hub's lock, so it must be quick.
+	accept func( event string , data string ) bool
+	// missed is set when an event was dropped for a full queue.
+	missed atomic.Bool
 }
 
 // Hub is one topic: everyone connected to it gets everything published to it.
@@ -90,14 +99,14 @@ func NewHub( limit int ) ( hub *Hub ) {
 	return
 }
 
-func ( hub *Hub ) subscribe() ( joined *client , err error ) {
+func ( hub *Hub ) subscribe( accept func( event string , data string ) bool ) ( joined *client , err error ) {
 	hub.lock.Lock()
 	defer hub.lock.Unlock()
 	if hub.closed || len( hub.clients ) >= hub.limit {
 		err = ErrFull
 		return
 	}
-	joined = &client{ queue: make( chan string , queueSize ) , gone: make( chan struct{} ) }
+	joined = &client{ queue: make( chan string , queueSize ) , gone: make( chan struct{} ) , accept: accept }
 	hub.clients[ joined ] = struct{}{}
 	return
 }
@@ -108,15 +117,18 @@ func ( hub *Hub ) unsubscribe( leaving *client ) {
 	delete( hub.clients , leaving )
 }
 
-// Publish sends an event to everyone connected. It never blocks.
+// Publish sends an event to everyone connected who accepts it. It never
+// blocks.
 func ( hub *Hub ) Publish( event string , data string ) {
 	frame := Format( event , data )
 	hub.lock.Lock()
 	defer hub.lock.Unlock()
 	for connected := range hub.clients {
+		if connected.accept != nil && connected.accept( event , data ) == false { continue }
 		select {
 		case connected.queue <- frame:
 		default:
+			connected.missed.Store( true )
 		}
 	}
 }
@@ -140,6 +152,65 @@ func ( hub *Hub ) Close() {
 	}
 }
 
+// Hubs is one Hub per key, each made on first use: the Logs screen has one
+// per scope, so a page hears only its own log change and one instance's
+// open pages never take another's places.
+type Hubs struct {
+	limit  int
+	lock   sync.Mutex
+	hubs   map[string]*Hub
+	closed bool
+}
+
+// NewHubs makes a set of hubs of at most limit clients each.
+func NewHubs( limit int ) ( hubs *Hubs ) {
+	hubs = &Hubs{ limit: limit , hubs: map[string]*Hub{} }
+	return
+}
+
+// For is key's hub, made now if it is new. After Close it is a closed hub,
+// which refuses everyone.
+func ( hubs *Hubs ) For( key string ) ( hub *Hub ) {
+	hubs.lock.Lock()
+	defer hubs.lock.Unlock()
+	hub , ok := hubs.hubs[ key ]
+	if ok { return }
+	hub = NewHub( hubs.limit )
+	if hubs.closed {
+		hub.Close()
+		return
+	}
+	hubs.hubs[ key ] = hub
+	return
+}
+
+// Publish sends an event to everyone on key's hub, if anyone ever was.
+func ( hubs *Hubs ) Publish( key string , event string , data string ) {
+	hubs.lock.Lock()
+	hub , ok := hubs.hubs[ key ]
+	hubs.lock.Unlock()
+	if ok { hub.Publish( event , data ) }
+}
+
+// PublishAll sends an event to everyone on every hub: for something that
+// belongs to no one scope, like the server's background jobs.
+func ( hubs *Hubs ) PublishAll( event string , data string ) {
+	hubs.lock.Lock()
+	open := make( []*Hub , 0 , len( hubs.hubs ) )
+	for _ , hub := range hubs.hubs { open = append( open , hub ) }
+	hubs.lock.Unlock()
+	for _ , hub := range open { hub.Publish( event , data ) }
+}
+
+// Close closes every hub, and any made later.
+func ( hubs *Hubs ) Close() {
+	hubs.lock.Lock()
+	hubs.closed = true
+	open := hubs.hubs
+	hubs.lock.Unlock()
+	for _ , hub := range open { hub.Close() }
+}
+
 // Serve turns this request into a stream of hub's events. still is asked on
 // every heartbeat whether the stream may go on; it runs after the request has
 // ended, so it must not touch c, and anything it needs from the request has to
@@ -148,13 +219,21 @@ func ( hub *Hub ) Close() {
 // Everything used by the writer is taken here, before it starts: it runs on
 // its own goroutine, and c is reused as soon as the handler returns.
 func Serve( c fiber.Ctx , hub *Hub , still func() bool ) ( err error ) {
+	err = ServeOnly( c , hub , nil , still )
+	return
+}
+
+// ServeOnly is Serve for a page that wants only some of hub's events: accept
+// is asked about each one (see client.accept). The opening "changed", and the
+// one after a dropped event, always go.
+func ServeOnly( c fiber.Ctx , hub *Hub , accept func( event string , data string ) bool , still func() bool ) ( err error ) {
 	c.Set( fiber.HeaderContentType , "text/event-stream" )
 	c.Set( fiber.HeaderCacheControl , "no-store" )
 	// Without this nginx holds events back to fill a buffer.
 	c.Set( "X-Accel-Buffering" , "no" )
 	if c.Method() == fiber.MethodHead { return }
 
-	joined , subscribe_err := hub.subscribe()
+	joined , subscribe_err := hub.subscribe( accept )
 	if subscribe_err != nil {
 		c.Set( fiber.HeaderCacheControl , "" )
 		c.Set( fiber.HeaderContentType , fiber.MIMEApplicationJSON )
@@ -190,6 +269,11 @@ func pump( writer *bufio.Writer , connection net.Conn , joined *client , still f
 			return
 		case frame := <-joined.queue:
 			if send( writer , connection , frame ) == false { return }
+			// Something was dropped while the queue was full: now that it has
+			// emptied, one "changed" makes the page look again at everything.
+			if len( joined.queue ) == 0 && joined.missed.CompareAndSwap( true , false ) {
+				if send( writer , connection , Format( "changed" , "1" ) ) == false { return }
+			}
 		case <-ticker.C:
 			if still != nil && still() == false { return }
 			if send( writer , connection , pingFrame ) == false { return }

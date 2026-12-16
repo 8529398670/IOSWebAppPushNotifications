@@ -299,7 +299,7 @@ func TestDeleteAndUndo( t *testing.T ) {
 
 func TestStorageSaysWhatIsUsedAndWhatIsLeft( t *testing.T ) {
 	fixture := newFilesFixture( t )
-	if err := os.MkdirAll( fixture.cfg.Files.Dir , 0o700 ); err != nil { t.Fatal( err ) }
+	if err := os.MkdirAll( fixture.store.FilesDir() , 0o700 ); err != nil { t.Fatal( err ) }
 	owner := fixture.signIn( t , fixture.owner.ID )
 	alice := fixture.signIn( t , fixture.alice.ID )
 	if _ , err := models.CreateFile( fixture.store , fixture.cfg , fixture.alice.ID , "a.txt" , "text/plain" , 1000 ); err != nil { t.Fatal( err ) }
@@ -313,8 +313,8 @@ func TestStorageSaysWhatIsUsedAndWhatIsLeft( t *testing.T ) {
 	if status != http.StatusOK || all[ "used_bytes" ] != float64( 1500 ) {
 		t.Fatalf( "%d %v" , status , all )
 	}
-	if free , _ := all[ "disk_free_bytes" ].( float64 ); free <= 0 { t.Fatalf( "%v" , all ) }
-	if total , _ := all[ "disk_total_bytes" ].( float64 ); total <= 0 { t.Fatalf( "%v" , all ) }
+	// The disk is the owner's, from control (GET /api/owner/storage).
+	if _ , has := all[ "disk_free_bytes" ]; has { t.Fatalf( "%v" , all ) }
 
 	if status , _ = alice.do( t , http.MethodGet , "/api/admin/storage" , nil ); status != http.StatusForbidden {
 		t.Fatalf( "a user: %d" , status )
@@ -322,5 +322,27 @@ func TestStorageSaysWhatIsUsedAndWhatIsLeft( t *testing.T ) {
 	fixture.cfg.Files.Enabled = false
 	if status , _ = alice.do( t , http.MethodGet , "/api/account/storage" , nil ); status != http.StatusNotFound {
 		t.Fatalf( "files off: %d" , status )
+	}
+}
+
+// A download answers HEAD as it answers GET, with no csrf token asked of a
+// browser session, and a piece's number is checked before anything is read.
+func TestADownloadAnswersHeadAndAPieceNeedsItsNumber( t *testing.T ) {
+	fixture := newFilesFixture( t )
+	alice := fixture.signIn( t , fixture.alice.ID )
+	content := []byte( "hello" )
+	file_id := uploaded( t , alice , "a.txt" , content )
+	response , body := raw( t , alice , http.MethodHead , "/api/files/" + file_id + "/download" , nil , nil )
+	if response.StatusCode != 200 || len( body ) != 0 || response.Header.Get( "Content-Length" ) != fmt.Sprint( len( content ) ) {
+		t.Fatalf( "%d %q %v" , response.StatusCode , body , response.Header )
+	}
+
+	_ , reply := send( t , alice , "/api/files" , fiber.Map{ "name": "b.txt" , "size": 1 } )
+	for _ , index := range []string{ "-1" , "x" } {
+		response , body = raw( t , alice , http.MethodPost , "/api/files/" + reply[ "id" ].( string ) + "/chunks/" + index , []byte( "x" ) , map[ string ]string{ "X-CSRF-Token": alice.csrf( t ) } )
+		if response.StatusCode != 400 || strings.Contains( string( body ) , "bad piece number" ) == false { t.Fatalf( "%s: %d %s" , index , response.StatusCode , body ) }
+	}
+	if response , _ = raw( t , alice , http.MethodPost , "/api/files/" + reply[ "id" ].( string ) + "/chunks/0" , []byte( "x" ) , nil ); response.StatusCode != 403 {
+		t.Fatalf( "no csrf header: %d" , response.StatusCode )
 	}
 }

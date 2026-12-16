@@ -1,0 +1,1072 @@
+{
+  "about": "Shared account-transfer bundle cases (webserver-spec 03-auth AUTH-81..83, 13-conformance). Each case is a list of tar entries in order, packed into a gzip'd tar by the test. {{app}} is replaced by the app's slug. An entry has path and one of: text (UTF-8 bytes), json (one JSON document), jsonl (one JSON object per line, each line ending in \\n), symlink (a link to that target), dir (a directory entry). raw_text replaces the whole body. Keep the Go and Python copies identical.",
+  "valid": {
+    "name": "files_one_with_bytes_one_without",
+    "entries": [
+      {
+        "path": "manifest.json",
+        "json": {
+          "format": 1,
+          "app": "{{app}}",
+          "exported_at": "2026-12-14T12:00:00Z",
+          "account": {
+            "id": 7,
+            "display_name": "Dad",
+            "role": "user",
+            "expires_at": null
+          },
+          "parts": [
+            {
+              "name": "files",
+              "records": 2
+            }
+          ],
+          "not_transferred": []
+        }
+      },
+      {
+        "path": "files/f1src",
+        "text": "hello transfer\n"
+      },
+      {
+        "path": "parts/files.jsonl",
+        "jsonl": [
+          {
+            "id": "f1src",
+            "user_id": 7,
+            "name": "notes.txt",
+            "type": "text/plain",
+            "size": 15,
+            "chunks": 1,
+            "received": 1,
+            "state": "ready",
+            "created_at": "2026-12-01T10:00:00Z",
+            "updated_at": "2026-12-01T10:00:00Z"
+          },
+          {
+            "id": "f2src",
+            "user_id": 7,
+            "name": "missing.pdf",
+            "type": "application/pdf",
+            "size": 4,
+            "chunks": 1,
+            "received": 1,
+            "state": "ready",
+            "created_at": "2026-12-01T10:05:00Z",
+            "updated_at": "2026-12-01T10:05:00Z"
+          }
+        ]
+      }
+    ],
+    "expect": {
+      "status": 200,
+      "part": {
+        "name": "files",
+        "imported": 1,
+        "merged": 0,
+        "skipped": 1
+      },
+      "files": [
+        {
+          "name": "notes.txt",
+          "type": "text/plain",
+          "size": 15,
+          "content": "hello transfer\n",
+          "created_at": "2026-12-01T10:00:00Z"
+        }
+      ]
+    },
+    "note": "Import into a fresh account: notes.txt arrives with a new id and opens to its bytes; missing.pdf has no bytes and is skipped. With dry_run=true the same counts come back and nothing is written."
+  },
+  "refused": [
+    {
+      "name": "not_gzip",
+      "note": "the body is not gzip",
+      "raw_text": "this is not a bundle",
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "manifest_not_first",
+      "note": "manifest.json must be the first entry",
+      "entries": [
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "manifest_unparsable",
+      "note": "manifest.json does not parse",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "text": "{not json"
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "dotdot_path",
+      "note": "a path that climbs out",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/../escape",
+          "text": "x"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "other_path",
+      "note": "a path outside manifest.json, files/, parts/",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        },
+        {
+          "path": "notes/readme.txt",
+          "text": "x"
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "symlink_entry",
+      "note": "a link entry",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "symlink": "/etc/passwd"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "directory_entry",
+      "note": "a directory entry",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/",
+          "dir": true
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "duplicate_entry",
+      "note": "the same name twice",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "parts_before_files",
+      "note": "every files/ entry must come before every parts/ entry",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "file_without_record",
+      "note": "a file no files record names",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "files/nobody",
+          "text": "x"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "size_mismatch",
+      "note": "the bytes are not the record's size",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "count_mismatch",
+      "note": "the part's line count is not the manifest's records",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 5
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "unlisted_part_file",
+      "note": "a part file the manifest does not list",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        },
+        {
+          "path": "parts/themes.jsonl",
+          "jsonl": []
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "line_not_object",
+      "note": "a line that is not a JSON object",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "text": "[1,2]\n{\"id\": \"f2src\", \"user_id\": 7, \"name\": \"missing.pdf\", \"type\": \"application/pdf\", \"size\": 4, \"chunks\": 1, \"received\": 1, \"state\": \"ready\", \"created_at\": \"2026-12-01T10:05:00Z\", \"updated_at\": \"2026-12-01T10:05:00Z\"}\n"
+        }
+      ],
+      "status": 400,
+      "code": "bad_bundle"
+    },
+    {
+      "name": "format_newer",
+      "note": "a format this build does not read",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 2,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 409,
+      "code": "format_unsupported"
+    },
+    {
+      "name": "app_other",
+      "note": "another app's bundle",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "some-other-app",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        }
+      ],
+      "status": 409,
+      "code": "app_mismatch"
+    },
+    {
+      "name": "unknown_part",
+      "note": "a part this app has not registered; the message names it",
+      "entries": [
+        {
+          "path": "manifest.json",
+          "json": {
+            "format": 1,
+            "app": "{{app}}",
+            "exported_at": "2026-12-14T12:00:00Z",
+            "account": {
+              "id": 7,
+              "display_name": "Dad",
+              "role": "user",
+              "expires_at": null
+            },
+            "parts": [
+              {
+                "name": "files",
+                "records": 2
+              },
+              {
+                "name": "zz_unknown_part",
+                "records": 1
+              }
+            ],
+            "not_transferred": []
+          }
+        },
+        {
+          "path": "files/f1src",
+          "text": "hello transfer\n"
+        },
+        {
+          "path": "parts/files.jsonl",
+          "jsonl": [
+            {
+              "id": "f1src",
+              "user_id": 7,
+              "name": "notes.txt",
+              "type": "text/plain",
+              "size": 15,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:00:00Z",
+              "updated_at": "2026-12-01T10:00:00Z"
+            },
+            {
+              "id": "f2src",
+              "user_id": 7,
+              "name": "missing.pdf",
+              "type": "application/pdf",
+              "size": 4,
+              "chunks": 1,
+              "received": 1,
+              "state": "ready",
+              "created_at": "2026-12-01T10:05:00Z",
+              "updated_at": "2026-12-01T10:05:00Z"
+            }
+          ]
+        },
+        {
+          "path": "parts/zz_unknown_part.jsonl",
+          "jsonl": [
+            {
+              "id": "a"
+            }
+          ]
+        }
+      ],
+      "status": 409,
+      "code": "unknown_part"
+    }
+  ]
+}

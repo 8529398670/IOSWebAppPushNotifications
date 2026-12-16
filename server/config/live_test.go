@@ -40,7 +40,7 @@ func TestSaveAppliesLiveKeys( t *testing.T ) {
 	result , err := holder.Save( currentVersion( t , path ) , map[string]any{
 		"server.rate_limit_max": json.Number( "7" ),
 		"server.port":           json.Number( "9999" ),
-		"logs.echo":             true,
+		"server.control_socket": true,
 	} )
 	if err != nil { t.Fatal( err ) }
 	if holder.Get().RateLimitMax != 7 {
@@ -49,7 +49,7 @@ func TestSaveAppliesLiveKeys( t *testing.T ) {
 	if holder.Get().Port == 9999 {
 		t.Fatal( "server.port applied without a restart" )
 	}
-	if strings.Join( result.Live , "," ) != "server.rate_limit_max" || strings.Join( result.Restart , "," ) != "server.port" || strings.Join( result.Unchanged , "," ) != "logs.echo" {
+	if strings.Join( result.Live , "," ) != "server.rate_limit_max" || strings.Join( result.Restart , "," ) != "server.port" || strings.Join( result.Unchanged , "," ) != "server.control_socket" {
 		t.Fatalf( "unexpected result %+v" , result )
 	}
 	raw , _ := os.ReadFile( path )
@@ -86,7 +86,7 @@ func TestSaveRefusesInvalidValues( t *testing.T ) {
 	for _ , changes := range []map[string]any{
 		{ "server.port": json.Number( "0" ) },
 		{ "server.port": "eighty" },
-		{ "server.trust_proxy": true },
+		{ "server.trust_proxy": true , "server.trusted_proxies": []any{} },
 		{ "files.max_file_bytes": json.Number( "0" ) },
 		{ "server.rate_limit_upload_max": json.Number( "0" ) },
 	} {
@@ -141,14 +141,18 @@ func TestPollAppliesAHandEdit( t *testing.T ) {
 	os.WriteFile( path , []byte( strings.Replace( edited , "rate_limit_max: 7  " , "rate_limit_max: 8  " , 1 ) ) , 0o600 )
 	holder.Poll()
 	holder.Poll()
+	if holder.Get().RateLimitMax != 8 {
+		t.Fatalf( "not recovered: %d" , holder.Get().RateLimitMax )
+	}
+
 	snapshot , _ = holder.Snapshot()
-	if snapshot.Error != nil || holder.Get().RateLimitMax != 8 {
-		t.Fatalf( "not recovered: %+v %d" , snapshot.Error , holder.Get().RateLimitMax )
+	if snapshot.Error != nil {
+		t.Fatalf( "not recovered: %+v" , snapshot.Error )
 	}
 
 	// The server's own save is not news to the watcher.
 	before := notified
-	if _ , err := holder.Save( snapshot.Version , map[string]any{ "logs.echo": false } ); err != nil { t.Fatal( err ) }
+	if _ , err := holder.Save( snapshot.Version , map[string]any{ "server.rate_limit_max": json.Number( "9" ) } ); err != nil { t.Fatal( err ) }
 	holder.Poll()
 	holder.Poll()
 	if notified != before + 1 {
@@ -169,9 +173,20 @@ func TestSnapshotNeverHoldsTheKey( t *testing.T ) {
 func TestContainerLocksScriptKeys( t *testing.T ) {
 	holder , path := newTestHolder( t )
 	inContainer( t , path , t.TempDir() )
-	_ , err := holder.Save( currentVersion( t , path ) , map[string]any{ "docker.data_dir": "/home" } )
+	_ , err := holder.Save( currentVersion( t , path ) , map[string]any{ "docker.memory": "1g" } )
 	if errors.Is( err , ErrLocked ) == false {
 		t.Fatalf( "expected ErrLocked, got %v" , err )
+	}
+}
+
+// S2: a path is file-only outside the container too.
+func TestPathsAreFileOnlyEverywhere( t *testing.T ) {
+	holder , path := newTestHolder( t )
+	for _ , key := range []string{ "server.static_dir" , "server.language_file" , "server.app_dir" , "docker.data_dir" , "build.output_dir" } {
+		_ , err := holder.Save( currentVersion( t , path ) , map[string]any{ key: filepath.Dir( path ) } )
+		if errors.Is( err , ErrFileOnly ) == false {
+			t.Fatalf( "%s: expected ErrFileOnly, got %v" , key , err )
+		}
 	}
 }
 
@@ -198,5 +213,35 @@ func TestWriteInPlaceKeepsTheFileAndABackup( t *testing.T ) {
 	renamed , _ := os.Stat( path )
 	if renamed.Mode().Perm() != 0o640 {
 		t.Fatalf( "mode not kept: %o" , renamed.Mode().Perm() )
+	}
+}
+
+// app.repo is live, loses a trailing / or .git, and builds file links; an
+// address that is not https is refused.
+func TestRepoIsLiveAndCleaned( t *testing.T ) {
+	holder , path := newTestHolder( t )
+	// A scaffold given --repo, or a github.com module path, starts with one.
+	if _ , err := holder.Save( currentVersion( t , path ) , map[string]any{ "app.repo": "" } ); err != nil {
+		t.Fatal( err )
+	}
+	if holder.Get().RepoFile( "config/api.json" ) != "" {
+		t.Fatal( "no repo should mean no link" )
+	}
+	if _ , err := holder.Save( currentVersion( t , path ) , map[string]any{ "app.repo": "https://github.com/you/app.git/" } ); err != nil {
+		t.Fatal( err )
+	}
+	cfg := holder.Get()
+	if cfg.Repo != "https://github.com/you/app" {
+		t.Fatalf( "repo not cleaned: %q" , cfg.Repo )
+	}
+	if link := cfg.RepoFile( "/config/api.json" ); link != "https://github.com/you/app/blob/HEAD/config/api.json" {
+		t.Fatalf( "link: %q" , link )
+	}
+	for _ , bad := range []string{ "http://github.com/you/app" , "github.com/you/app" , "https://github.com/you/app?x=1" , "javascript:alert(1)" } {
+		_ , err := holder.Save( currentVersion( t , path ) , map[string]any{ "app.repo": bad } )
+		var validation *ValidationError
+		if errors.As( err , &validation ) == false {
+			t.Fatalf( "%q: expected a validation error, got %v" , bad , err )
+		}
 	}
 }

@@ -14,8 +14,6 @@ import (
 	fiber "github.com/gofiber/fiber/v3"
 
 	config "ipb/server/config"
-	db "ipb/server/db"
-	encryption "ipb/server/encryption"
 	models "ipb/server/models"
 	security "ipb/server/security"
 	static "ipb/server/static"
@@ -45,9 +43,15 @@ func useDefaults( t *testing.T ) {
 	// about the features themselves, so they run on the template's choice
 	// whatever that was.
 	pinned , _ , err := config.EditChanges( defaults , map[string]any{
-		"auth.api_keys": true , "auth.invite_links": true , "auth.two_factor": true , "auth.passwords": false ,
-		"server.mcp": true , "files.enabled": true , "webhooks.enabled": true ,
-		"metrics.enabled": false , "backups.enabled": false ,
+		"auth.api_keys": true ,
+		"auth.invite_links": true ,
+		"auth.two_factor": true ,
+		"auth.passwords": false ,
+		"server.mcp": true ,
+		"files.enabled": true ,
+		"webhooks.enabled": true ,
+		"metrics.enabled": false ,
+		"backups.enabled": false ,
 	} , "defaults.yaml" , false )
 	if err != nil { t.Fatal( err ) }
 	config.UseEmbedded( pinned , header )
@@ -66,38 +70,24 @@ func newSettingsFixture( t *testing.T ) ( fixture *settingsFixture ) {
 
 	cfg , err := config.LoadPath( path , true )
 	if err != nil { t.Fatal( err ) }
-	store , err := db.Open( cfg )
-	if err != nil { t.Fatal( err ) }
-	t.Cleanup( func() { store.Close() } )
-
-	owner , _ := models.CreateUser( store , "Owner" , models.RoleAdmin )
-	if _ , err = models.EnsureOwner( store ); err != nil { t.Fatal( err ) }
+	manager , store , owner := testInstance( t , cfg )
 	other , _ := models.CreateUser( store , "Other admin" , models.RoleAdmin )
 	key , _ , err := models.IssueAPIKey( store , owner.ID , "admin" , models.RoleAdmin , time.Hour )
 	if err != nil { t.Fatal( err ) }
 
 	settings := config.NewHolder( cfg )
 	static_server , _ := static.New( fstest.MapFS{ "index.html": { Data: []byte( "index" ) } } )
-	handlers := New( store , settings , security.New( store , settings ) , nil , static_server , "test" )
+	handlers := New( manager , settings , security.New( manager , settings ) , nil , static_server , "test" )
 	app := fiber.New()
+	app.Use( checkReplies( t ) )
 	handlers.Register( app )
 
-	fixture = &settingsFixture{ app: app , settings: settings , path: path , key: key }
+	fixture = &settingsFixture{ app: app , settings: settings , path: path }
+	fixture.key = key
 	fixture.owner = sessionCookie( t , store , cfg , owner.ID )
 	fixture.admin = sessionCookie( t , store , cfg , other.ID )
 	_ , me := fixture.request( t , http.MethodGet , "/api/me" , fixture.owner , "" , "" )
 	fixture.csrf , _ = me[ "csrf_token" ].( string )
-	return
-}
-
-func sessionCookie( t *testing.T , store *db.Store , cfg *config.Config , user_id uint64 ) ( cookie string ) {
-	t.Helper()
-	login , err := models.IssueLoginToken( store , user_id , time.Hour )
-	if err != nil { t.Fatal( err ) }
-	signed , err := models.RedeemLoginToken( store , login , models.SignInRules{ SessionTTL: time.Hour } )
-	if err != nil { t.Fatal( err ) }
-	sealed , _ := encryption.ChaChaEncryptString( cfg.SecretKey , signed.SessionCredential )
-	cookie = cfg.CookieName + "=" + sealed
 	return
 }
 
@@ -167,6 +157,28 @@ func TestSaveSettings( t *testing.T ) {
 	if status != 400 || reply[ "error" ] != "invalid_settings" {
 		t.Fatalf( "invalid value: status %d %v" , status , reply )
 	}
+}
+
+// S2: a path is never set from Settings, inside a container or out. Before,
+// the owner's screen could point static_dir at the config folder, and the
+// static handler then served secret.key to anyone.
+func TestSettingsNeverChangeAPath( t *testing.T ) {
+	fixture := newSettingsFixture( t )
+	for _ , key := range []string{ "server.static_dir" , "server.language_file" , "server.app_dir" , "docker.data_dir" , "build.output_dir" } {
+		_ , snapshot := fixture.request( t , http.MethodGet , "/api/owner/settings" , fixture.owner , "" , "" )
+		version , _ := snapshot[ "version" ].( string )
+		body := `{"csrf_token":"` + fixture.csrf + `","version":"` + version + `","changes":{"` + key + `":"/s2-probe"}}`
+		status , reply := fixture.request( t , http.MethodPost , "/api/owner/settings" , fixture.owner , "" , body )
+		if status != 403 || reply[ "error" ] != "settings_file_only" {
+			t.Fatalf( "%s: status %d %v" , key , status , reply )
+		}
+	}
+	raw , _ := os.ReadFile( fixture.path )
+	if strings.Contains( string( raw ) , "s2-probe" ) { t.Fatalf( "config.yaml was changed:\n%s" , raw ) }
+	// The screen shows them as fixed.
+	_ , snapshot := fixture.request( t , http.MethodGet , "/api/owner/settings" , fixture.owner , "" , "" )
+	encoded , _ := json.Marshal( snapshot )
+	if strings.Contains( string( encoded ) , `"file_only":true` ) == false { t.Fatalf( "no key is marked file_only: %s" , encoded ) }
 }
 
 func TestMCPFollowsTheSetting( t *testing.T ) {

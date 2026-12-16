@@ -3,11 +3,13 @@
 // admin; the server checks again on every call.
 const Invites = {
   async init( me ) {
-    if ( me.role !== "admin" || me.invite_links_enabled === false ) return;
+    if ( !App.isAdmin( me ) || me.scope === "c" || me.invite_links_enabled === false ) return;
     Dom.show( Dom.get( "invite-links-panel" ) , true );
     Dom.onSubmit( Dom.get( "create-invite-form" ) , this.onCreate.bind( this ) );
     Dom.get( "copy-invite-button" ).addEventListener( "click" , this.onCopy.bind( this ) );
     Qr.toggle( Dom.get( "invite-link-qr-button" ) , Dom.get( "invite-link-qr" ) , Dom.get( "invite-link-value" ) );
+    Pager.sortable( "invite-links-table" , () => this.refresh() );
+    Pager.search( "invite-links-table" , "invites-search" , () => this.refresh() );
     await this.refresh();
   },
 
@@ -17,7 +19,7 @@ const Invites = {
     const maxUses = parseInt( Dom.get( "invite-uses" ).value , 10 );
     const days = parseInt( Dom.get( "invite-days" ).value , 10 );
     try {
-      const created = await Api.createInvite( label , maxUses , days );
+      const created = await Api.createInvite( label , maxUses , days , Dom.get( "invite-role" ).value );
       // A path, not a URL, for the same reason as a login link: the browser
       // knows its public origin, the server behind a proxy may not.
       Dom.text( Dom.get( "invite-link-value" ) , window.location.origin + created.join_path );
@@ -44,7 +46,7 @@ const Invites = {
 
   async refresh() {
     const body = Dom.get( "invite-links-table" ).querySelector( "tbody" );
-    await Pager.load( "invite-links-table" , "invite_links" , ( offset ) => Api.listInvites( offset ) , function ( link ) {
+    await Pager.load( "invite-links-table" , "invite_links" , ( offset ) => Api.listInvites( offset , Pager.params( "invite-links-table" ) ) , function ( link ) {
       const revokeButton = !link.live ? null : Dom.el( "button" , {
         class: "btn btn-sm btn-outline-danger",
         text: I18n.get( "invite_links.revoke_button" ),
@@ -142,13 +144,20 @@ const Invites = {
         },
       } );
 
+      const maker = Dom.el( "div" , {
+        class: "small text-body-secondary",
+        text: I18n.get( "invite_links.made_by" ).replace( "{name}" , () => link.created_by_name || ( "#" + link.created_by ) ),
+      } );
+      // Most links are for users; say so only when its people join as viewers.
+      const joinsAs = link.role === "viewer" ? Dom.el( "div" , { class: "small text-body-secondary" , text: I18n.get( "invite_links.viewer_note" ) } ) : null;
+
       body.appendChild( Dom.el( "tr" , { children: [
-        Dom.el( "td" , { children: [ label ] } ),
+        Dom.el( "td" , { children: [ label , maker , joinsAs ].filter( Boolean ) } ),
         Dom.el( "td" , { text: joined } ),
         Dom.el( "td" , { children: [ Invites.status( link ) ] } ),
         Dom.el( "td" , { children: [ Dom.when( link.expires_at ) ] } ),
         Dom.el( "td" , { children: [
-          Dom.el( "div" , { class: "row-actions" , children: [ editButton , switchOnButton , revokeButton , deleteButton ].filter( Boolean ) } ),
+          Dom.rowActions( link.label , [ editButton , switchOnButton , revokeButton , deleteButton ] ),
         ] } ),
       ] } ) );
     } );

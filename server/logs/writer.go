@@ -35,7 +35,11 @@ type Logger struct {
 	// settings changes while the server runs (see Apply), so everything reads
 	// it through Settings() rather than holding on to a copy.
 	settings atomic.Pointer[config.LogsConfig]
+	// key is secret.key's PurposeLogs subkey, which every line is sealed
+	// with; oldKey is secret.key itself, which lines written before subkeys
+	// were sealed with, so those still read.
 	key      string
+	oldKey   string
 	encrypt  bool
 
 	queue   chan Entry
@@ -59,7 +63,13 @@ type Logger struct {
 	// now is time.Now, replaced in tests.
 	now func() time.Time
 
-	onFlushed func()
+	// onFlushed is told which log it was, so a page hears only its own.
+	onFlushed func( scope string )
+
+	// scope is an instance's id for an instance's log, empty for the
+	// control log; scopes is the control log's instance logs (scopes.go).
+	scope  string
+	scopes *scopeSet
 	// unannounced means entries were written since onFlushed last ran.
 	unannounced bool
 }
@@ -68,7 +78,8 @@ type Logger struct {
 // the key in secret.key and server.encrypt_at_rest.
 func New( settings config.LogsConfig , key string , encrypt bool ) ( logger *Logger ) {
 	logger = &Logger{
-		key:      key,
+		key:      encryption.SubKey( key , encryption.PurposeLogs ),
+		oldKey:   key,
 		encrypt:  encrypt,
 		queue:    make( chan Entry , queueSize ),
 		stop:     make( chan struct{} ),
@@ -98,6 +109,7 @@ func ( logger *Logger ) Settings() ( settings config.LogsConfig ) {
 func ( logger *Logger ) Apply( next config.LogsConfig ) {
 	if logger == nil { return }
 	current := logger.Settings()
+	logger.applyChildren( next )
 	next.Dir = current.Dir
 	next.Enabled = current.Enabled
 	logger.settings.Store( &next )
@@ -118,7 +130,7 @@ func ( logger *Logger ) Dropped() ( count int64 ) {
 // entries reach the disk. It is how the Logs screen hears there is something
 // to read, and it runs on the writer's goroutine, so it must not block. Set it
 // before Start.
-func ( logger *Logger ) OnFlushed( notify func() ) {
+func ( logger *Logger ) OnFlushed( notify func( scope string ) ) {
 	if logger == nil { return }
 	logger.onFlushed = notify
 }
@@ -127,11 +139,14 @@ func ( logger *Logger ) Start() {
 	if logger.Enabled() == false || logger.started { return }
 	logger.started = true
 	go logger.run()
+	logger.startChildren()
 }
 
 // Close writes whatever is queued and closes the file. main.go calls it on
 // shutdown, after the HTTP server has stopped taking requests.
 func ( logger *Logger ) Close() {
+	if logger == nil { return }
+	logger.closeChildren()
 	if logger.Enabled() == false || logger.started == false { return }
 	close( logger.stop )
 	<-logger.done
@@ -139,8 +154,20 @@ func ( logger *Logger ) Close() {
 
 // Log queues an entry. It never blocks: a full queue drops the entry and
 // counts it, and the writer logs the count once it catches up.
+//
+// An entry whose Scope names an instance goes to that instance's log (For).
+// One for an instance with no log stays in the control log, Scope kept to
+// say which instance it was about.
 func ( logger *Logger ) Log( entry Entry ) {
 	if logger.Enabled() == false { return }
+	if entry.Scope != "" && entry.Scope != logger.Scope() {
+		if scoped := logger.For( entry.Scope ); scoped != nil && scoped != logger {
+			scoped.Log( entry )
+			return
+		}
+	} else {
+		entry.Scope = ""
+	}
 	if entry.TS.IsZero() {
 		entry.TS = logger.now()
 	}
@@ -181,7 +208,7 @@ func ( logger *Logger ) run() {
 			}
 			logger.flush()
 			if logger.unannounced && logger.onFlushed != nil {
-				logger.onFlushed()
+				logger.onFlushed( logger.Scope() )
 			}
 			logger.unannounced = false
 		case <-logger.stop:
@@ -337,5 +364,8 @@ func ( logger *Logger ) decode( line []byte ) ( plain []byte , err error ) {
 	count , err := base64.StdEncoding.Decode( sealed , line )
 	if err != nil { return }
 	plain , err = encryption.ChaChaDecryptBytes( logger.key , sealed[ :count ] )
+	if err != nil && logger.oldKey != "" {
+		plain , err = encryption.ChaChaDecryptBytes( logger.oldKey , sealed[ :count ] )
+	}
 	return
 }

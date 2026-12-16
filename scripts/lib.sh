@@ -21,15 +21,24 @@ PID_FILE="${RUN_DIR}/server.pid"
 # debugging, not shipping. The version is the UTC build time
 # (2026.10.23-1412): it sorts, it says when, and the commit hash is stamped
 # separately alongside it.
+# read_skill_origin sets SKILL and SKILL_COMMIT from .skill-origin.yaml, the
+# skill and commit this app was scaffolded from (or last upgraded to), for
+# /api/me. Both empty without the file.
+read_skill_origin() {
+  SKILL="$( sed -n 's/^skill:[[:space:]]*//p' .skill-origin.yaml 2>/dev/null | head -n 1 | tr -d "\"' \r" )"
+  SKILL_COMMIT="$( sed -n 's/^commit:[[:space:]]*//p' .skill-origin.yaml 2>/dev/null | head -n 1 | tr -d "\"' \r" )"
+}
+
 build_binary() {
   VERSION="$( date -u +%Y.%m.%d-%H%M )"
   COMMIT="$( git rev-parse --short HEAD 2>/dev/null || echo "unknown" )"
+  read_skill_origin
   if ! command -v go >/dev/null 2>&1; then
     echo "ERROR: go is not on PATH. Install Go (https://go.dev/dl/) and re-run." >&2
     exit 1
   fi
   if ! go build -buildvcs=false -trimpath \
-         -ldflags "-X main.version=${VERSION} -X main.commit=${COMMIT}" \
+         -ldflags "-X main.version=${VERSION} -X main.commit=${COMMIT} -X main.skill=${SKILL} -X main.skillCommit=${SKILL_COMMIT}" \
          -o "$BINARY" .; then
     echo "" >&2
     echo "ERROR: the build failed (above). Nothing was stopped or started." >&2
@@ -93,13 +102,23 @@ stop_our_server() {
   rm -f "$PID_FILE"
 }
 
+# .run/ holds the server's log, and a first run's log holds the owner's
+# one-time login link -- so only this account may read any of it, whatever the
+# umask: 0700 for the folder, 0600 for the log. chmod as well as umask, so a
+# .run/ from before this rule is closed too.
+private_run_dir() {
+  ( umask 077 && mkdir -p "$RUN_DIR" && : >> "$LOG_FILE" )
+  chmod 700 "$RUN_DIR"
+  chmod 600 "$LOG_FILE"
+}
+
 # Start scripts/run.sh detached, its output in .run/server.log, and wait until
 # the server answers. On success BACKGROUND_PID is the server's pid; on failure
 # the end of the log is shown and the script exits.
 LOG_FILE="${RUN_DIR}/server.log"
 start_in_background() {
   local launched
-  mkdir -p "$RUN_DIR"
+  private_run_dir
   # nohup so closing this terminal does not take the server with it. run.sh
   # execs the server, so the pid it writes is the server's.
   nohup scripts/run.sh > "$LOG_FILE" 2>&1 < /dev/null &

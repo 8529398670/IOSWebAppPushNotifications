@@ -162,7 +162,7 @@ const Join = {
       this.invalid( error );
       return;
     }
-    App.showError( error.message );
+    App.showFieldError( error.message , { pin_needed: "join-pin" , pin_wrong: "join-pin" , bad_pin: "join-pin" } );
   },
 
   // replace, not assign: the link should not stay in the back button.

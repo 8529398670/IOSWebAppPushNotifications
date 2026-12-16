@@ -10,6 +10,7 @@ import (
 
 	config "ipb/server/config"
 	db "ipb/server/db"
+	instances "ipb/server/instances"
 	models "ipb/server/models"
 )
 
@@ -39,10 +40,12 @@ const (
 // given up on. A message that matters this soon has little use after hours.
 var retryAfter = []time.Duration{ 5 * time.Second , 15 * time.Second , time.Minute , 5 * time.Minute , 15 * time.Minute , time.Hour }
 
-// Dispatcher works through the outbox. It is separate from the webhooks one,
+// Dispatcher works through every instance's outbox. It is separate from the webhooks one,
 // which stops when webhooks are off, sends one at a time and backs off for hours.
 type Dispatcher struct {
-	store    *db.Store
+	// each runs visit once per instance with its database, and answers the
+	// failures by scope: instances.Manager.Each.
+	each     func( visit func( instance instances.Instance , store *db.Store ) error ) map[string]error
 	settings *config.Holder
 	client   *http.Client
 	// allow is AllowedEndpoint, and only a test replaces it.
@@ -56,9 +59,9 @@ type Dispatcher struct {
 }
 
 // New makes a Dispatcher that sends over the guarded client.
-func New( store *db.Store , settings *config.Holder ) ( dispatcher *Dispatcher ) {
+func New( manager *instances.Manager , settings *config.Holder ) ( dispatcher *Dispatcher ) {
 	dispatcher = &Dispatcher{
-		store:    store,
+		each:     manager.Each,
 		settings: settings,
 		client:   NewClient(),
 		allow:    AllowedEndpoint,
@@ -89,39 +92,37 @@ type tally struct {
 	gone   atomic.Int64
 }
 
-// Run is the job. Only trouble with the database fails it: a push service being
-// down is what the retries are for.
+// Run is the job. Only trouble with a database fails it: a push service being
+// down is what the retries are for. An instance whose database fails is left
+// alone for the rest of the run, and the others go on.
 func ( dispatcher *Dispatcher ) Run() ( note string , err error ) {
 	counts := &tally{}
 	defer func() {
 		note = fmt.Sprintf( "sent %d, gave up on %d, dropped %d dead devices" , counts.sent.Load() , counts.failed.Load() , counts.gone.Load() )
 	}()
 
-	cfg := dispatcher.settings.Get()
-	public_key , private_key , err := models.LoadVAPIDKeys( dispatcher.store , cfg.SecretKey )
-	if err != nil { return }
-	sender := &Sender{ PublicKey: public_key , PrivateKey: private_key , Subject: cfg.Push.Subject , Client: dispatcher.client , allow: dispatcher.allow }
+	broken := map[string]error{}
+	defer func() {
+		for scope , failure := range broken {
+			err = errors.Join( err , fmt.Errorf( "%s: %w" , scope , failure ) )
+		}
+	}()
 
 	deadline := time.Now().Add( runLimit )
 	for time.Now().Before( deadline ) {
-		now := time.Now().UTC()
-		if _ , err = models.QueueDueRepeats( dispatcher.store , now ); err != nil { return }
-		due , next , list_err := models.DuePushDeliveries( dispatcher.store , now , sendsPerPass )
-		if list_err != nil {
-			err = list_err
+		busy := false
+		next := time.Time{}
+		failures := dispatcher.each( func( instance instances.Instance , store *db.Store ) ( visit_err error ) {
+			if broken[ instance.IID ] != nil { return }
+			sent , instance_next , visit_err := dispatcher.pass( store , counts )
+			if visit_err != nil { return }
+			busy = busy || sent
+			next = sooner( next , instance_next )
 			return
-		}
-		if len( due ) > 0 {
-			if err = dispatcher.sendAll( sender , cfg.URL , due , counts ); err != nil { return }
-			continue
-		}
+		} )
+		for scope , failure := range failures { broken[ scope ] = failure }
+		if busy { continue }
 
-		repeat_at , repeat_err := models.NextRepeatAt( dispatcher.store )
-		if repeat_err != nil {
-			err = repeat_err
-			return
-		}
-		if next.IsZero() || ( repeat_at.IsZero() == false && repeat_at.Before( next ) ) { next = repeat_at }
 		if next.IsZero() || time.Until( next ) > holdFor {
 			select {
 			case <-dispatcher.wake:
@@ -143,7 +144,38 @@ func ( dispatcher *Dispatcher ) Run() ( note string , err error ) {
 	return
 }
 
-func ( dispatcher *Dispatcher ) sendAll( sender *Sender , base_url string , due []*models.PushDelivery , counts *tally ) ( err error ) {
+// sooner is the earlier of two times, where zero means never.
+func sooner( a time.Time , b time.Time ) ( result time.Time ) {
+	result = a
+	if a.IsZero() || ( b.IsZero() == false && b.Before( a ) ) { result = b }
+	return
+}
+
+// pass sends what one instance has due now. sent false means there was nothing,
+// and next is when there will be something; zero for not at all.
+func ( dispatcher *Dispatcher ) pass( store *db.Store , counts *tally ) ( sent bool , next time.Time , err error ) {
+	now := time.Now().UTC()
+	if _ , err = models.QueueDueRepeats( store , now ); err != nil { return }
+	due , next , err := models.DuePushDeliveries( store , now , sendsPerPass )
+	if err != nil { return }
+	if len( due ) == 0 {
+		repeat_at , repeat_err := models.NextRepeatAt( store )
+		next , err = sooner( next , repeat_at ) , repeat_err
+		return
+	}
+
+	// Loaded only when there is something to send, so an instance nobody
+	// sends in never makes a pair.
+	cfg := dispatcher.settings.Get()
+	public_key , private_key , err := models.LoadVAPIDKeys( store )
+	if err != nil { return }
+	sender := &Sender{ PublicKey: public_key , PrivateKey: private_key , Subject: cfg.Push.Subject , Client: dispatcher.client , allow: dispatcher.allow }
+	sent = true
+	err = dispatcher.sendAll( store , sender , cfg.URL , due , counts )
+	return
+}
+
+func ( dispatcher *Dispatcher ) sendAll( store *db.Store , sender *Sender , base_url string , due []*models.PushDelivery , counts *tally ) ( err error ) {
 	slots := make( chan struct{} , sendersPerPass )
 	failures := make( chan error , len( due ) )
 	var waiting sync.WaitGroup
@@ -153,7 +185,7 @@ func ( dispatcher *Dispatcher ) sendAll( sender *Sender , base_url string , due 
 		go func() {
 			defer waiting.Done()
 			defer func() { <-slots }()
-			if deliver_err := dispatcher.deliver( sender , base_url , delivery , counts ); deliver_err != nil {
+			if deliver_err := dispatcher.deliver( store , sender , base_url , delivery , counts ); deliver_err != nil {
 				failures <- deliver_err
 			}
 		}()
@@ -167,32 +199,32 @@ func ( dispatcher *Dispatcher ) sendAll( sender *Sender , base_url string , due 
 }
 
 // deliver makes one attempt and decides what becomes of the row.
-func ( dispatcher *Dispatcher ) deliver( sender *Sender , base_url string , delivery *models.PushDelivery , counts *tally ) ( err error ) {
+func ( dispatcher *Dispatcher ) deliver( store *db.Store , sender *Sender , base_url string , delivery *models.PushDelivery , counts *tally ) ( err error ) {
 	now := time.Now().UTC()
 	if now.After( delivery.ExpiresAt ) {
 		counts.failed.Add( 1 )
-		err = models.FinishPushDelivery( dispatcher.store , delivery.ID )
+		err = models.FinishPushDelivery( store , delivery.ID )
 		return
 	}
-	subscription , get_err := models.GetPushSubscription( dispatcher.store , delivery.SubscriptionID )
+	subscription , get_err := models.GetPushSubscription( store , delivery.SubscriptionID )
 	if errors.Is( get_err , db.ErrNotFound ) {
-		err = models.FinishPushDelivery( dispatcher.store , delivery.ID )
+		err = models.FinishPushDelivery( store , delivery.ID )
 		return
 	}
 	if get_err != nil {
 		err = get_err
 		return
 	}
-	item , item_err := models.GetInboxItem( dispatcher.store , delivery.UserID , delivery.ItemID )
+	item , item_err := models.GetInboxItem( store , delivery.UserID , delivery.ItemID )
 	if errors.Is( item_err , models.ErrInboxGone ) || ( item_err == nil && item.Deleted() ) {
-		err = models.FinishPushDelivery( dispatcher.store , delivery.ID )
+		err = models.FinishPushDelivery( store , delivery.ID )
 		return
 	}
 	if item_err != nil {
 		err = item_err
 		return
 	}
-	badge , err := models.UnreadCount( dispatcher.store , delivery.UserID )
+	badge , err := models.UnreadCount( store , delivery.UserID )
 	if err != nil { return }
 	payload , err := Payload( NotificationFor( item , base_url , badge ) )
 	if err != nil { return }
@@ -201,21 +233,21 @@ func ( dispatcher *Dispatcher ) deliver( sender *Sender , base_url string , deli
 	switch {
 	case send_err == nil && result.Gone:
 		counts.gone.Add( 1 )
-		err = models.DeletePushSubscription( dispatcher.store , subscription.ID )
+		err = models.DeletePushSubscription( store , subscription.ID )
 	case send_err == nil && result.Status >= 200 && result.Status < 300:
 		counts.sent.Add( 1 )
-		err = models.FinishPushDelivery( dispatcher.store , delivery.ID )
+		err = models.FinishPushDelivery( store , delivery.ID )
 	case send_err != nil || result.Status == http.StatusTooManyRequests || result.Status >= 500:
 		if delivery.Attempts >= len( retryAfter ) {
 			counts.failed.Add( 1 )
-			err = models.FinishPushDelivery( dispatcher.store , delivery.ID )
+			err = models.FinishPushDelivery( store , delivery.ID )
 			return
 		}
-		err = models.RetryPushDelivery( dispatcher.store , delivery.ID , now.Add( retryAfter[ delivery.Attempts ] ) )
+		err = models.RetryPushDelivery( store , delivery.ID , now.Add( retryAfter[ delivery.Attempts ] ) )
 	default:
 		// Any other refusal will not change by asking again.
 		counts.failed.Add( 1 )
-		err = models.FinishPushDelivery( dispatcher.store , delivery.ID )
+		err = models.FinishPushDelivery( store , delivery.ID )
 	}
 	return
 }

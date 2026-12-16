@@ -3,16 +3,23 @@
 const Groups = {
   team: [],
 
-  async init( me ) {
+  init( me ) {
     this.me = me;
-    Dom.get( "create-group-button" ).addEventListener( "click" , () => this.edit( null ) );
-    await this.loadTeam();
-    await this.refresh();
+    Dom.show( Dom.get( "groups-panel" ) , true );
+    Dom.onPress( Dom.get( "create-group-button" ) , () => this.edit( null ) );
+    Nav.onOpen( "groups" , () => this.refresh() );
   },
 
+  // Everyone, read when the form opens: someone may have joined since.
   async loadTeam() {
-    const page = await Api.listTeam( 0 );
-    this.team = page.members;
+    const everyone = [];
+    let offset = 0;
+    while ( offset !== null && offset !== undefined ) {
+      const page = await Api.listTeam( offset );
+      everyone.push( ...page.members );
+      offset = page.next;
+    }
+    this.team = everyone;
   },
 
   refresh() {
@@ -22,6 +29,12 @@ const Groups = {
   },
 
   async edit( group ) {
+    try {
+      await this.loadTeam();
+    } catch ( error ) {
+      App.showError( error.message );
+      return;
+    }
     const options = this.team.map( ( person ) => ( { value: String( person.id ) , label: person.display_name } ) );
     await Dom.form( {
       title: I18n.get( group ? "groups.edit_heading" : "groups.create_heading" ),
@@ -37,13 +50,13 @@ const Groups = {
     } );
   },
 
-  button( key , tone , onClick ) {
-    return Dom.el( "button" , { class: "btn btn-sm btn-outline-" + tone , text: I18n.get( key ) , on: { click: onClick } } );
+  button( key , tone , onClick , write = true ) {
+    return Dom.el( "button" , { class: "btn btn-sm btn-outline-" + tone , attrs: write ? { "data-write": "" } : {} , text: I18n.get( key ) , on: { click: onClick } } );
   },
 
   row( group ) {
     const key = Dom.el( "code" , { text: group.key } );
-    const actions = [ this.button( "account.copy_button" , "secondary" , () => Dom.copy( key ) ) ];
+    const actions = [ this.button( "account.copy_button" , "secondary" , () => Dom.copy( key ) , false ) ];
     if ( group.can_manage ) {
       actions.push(
         this.button( "groups.edit_button" , "secondary" , () => this.edit( group ) ),
@@ -54,11 +67,11 @@ const Groups = {
     if ( group.is_member ) actions.push( this.button( "groups.leave_button" , "secondary" , () => this.leave( group ) ) );
 
     const names = group.members.map( ( member ) => member.display_name ).join( ", " );
-    return Dom.el( "tr" , { children: [ Dom.el( "td" , { children: [
+    return Dom.el( "tr" , { attrs: { "data-key": group.id } , children: [ Dom.el( "td" , { children: [
       Dom.el( "div" , { class: "fw-semibold" , text: group.name } ),
       Dom.el( "div" , { class: "small text-body-secondary" , text: names || I18n.get( "groups.no_members" ) } ),
       Dom.el( "div" , { class: "small mt-1 text-break" , children: [ key ] } ),
-      Dom.el( "div" , { class: "d-flex flex-wrap gap-2 mt-2" , children: actions } ),
+      Dom.el( "div" , { class: "mt-2" , children: [ Dom.rowActions( group.name , actions ) ] } ),
     ] } ) ] } );
   },
 

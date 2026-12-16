@@ -3,6 +3,7 @@ package jobs
 import (
 	errors "errors"
 	filepath "path/filepath"
+	strings "strings"
 	sync "sync"
 	atomic "sync/atomic"
 	testing "testing"
@@ -68,6 +69,17 @@ func TestNeverRunJobIsDueAtOnce( t *testing.T ) {
 	if status.LastSuccess == nil || status.LastFailure != nil {
 		t.Fatalf( "success and failure stamps: %+v" , status )
 	}
+}
+
+func TestRegisteringANameTwicePanics( t *testing.T ) {
+	registry , _ := testRegistry( t )
+	registry.Register( "a" , hour , func() ( note string , err error ) { return } )
+	defer func() {
+		message , _ := recover().( string )
+		if strings.Contains( message , `"a" is already registered` ) == false { t.Fatalf( "recovered %q" , message ) }
+	}()
+	registry.Register( "a" , hour , func() ( note string , err error ) { return } )
+	t.Fatal( "the second Register did not panic" )
 }
 
 func TestNotDueUntilTheIntervalHasPassed( t *testing.T ) {
@@ -218,4 +230,30 @@ func TestStopWaitsForARunAndGivesUpOnAStuckOne( t *testing.T ) {
 	if err := registry.RunNow( "a" ); err == nil {
 		t.Fatal( "a stopped registry started a run" )
 	}
+}
+
+func TestOnChangeHearsTheStartAndTheEnd( t *testing.T ) {
+	registry , _ := testRegistry( t )
+	var lock sync.Mutex
+	heard := []string{}
+	registry.OnChange = func( name string ) {
+		lock.Lock()
+		defer lock.Unlock()
+		// The record is saved first, so a page reading now sees the change.
+		heard = append( heard , name + " running=" + boolText( row( t , registry , name ).Running ) )
+	}
+	registry.Register( "a" , hour , func() ( note string , err error ) { return } )
+	registry.RunDue( time.Now().UTC() )
+	settle( t , registry )
+	lock.Lock()
+	defer lock.Unlock()
+	if strings.Join( heard , "," ) != "a running=true,a running=false" {
+		t.Fatalf( "heard %v" , heard )
+	}
+}
+
+func boolText( value bool ) ( text string ) {
+	text = "false"
+	if value { text = "true" }
+	return
 }

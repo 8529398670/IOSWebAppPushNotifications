@@ -7,6 +7,7 @@ import (
 	sort "sort"
 	strings "strings"
 	time "time"
+	utf8 "unicode/utf8"
 
 	db "ipb/server/db"
 	encryption "ipb/server/encryption"
@@ -22,6 +23,17 @@ const (
 	EventUserCreated       = "user.created"
 	EventUserDisabled      = "user.disabled"
 	EventUserDeleted       = "user.deleted"
+	// EventUserDataCopied is POST /api/admin/users/{user_id}/copy-from
+	// (user_data.go), never on a dry run.
+	EventUserDataCopied    = "user.data_copied"
+	// EventUserExported and EventUserImported are the transfer routes
+	// (routes/transfer.go); an import sends its event never on a dry run.
+	EventUserExported      = "user.exported"
+	EventUserImported      = "user.imported"
+	// EventMirrorCreated and EventMirrorDeleted are the mirror routes
+	// (routes/mirrors.go). A sync sends nothing: it runs every 30 seconds.
+	EventMirrorCreated     = "mirror.created"
+	EventMirrorDeleted     = "mirror.deleted"
 	EventAPIKeyCreated     = "api_key.created"
 	EventAPIKeyRevoked     = "api_key.revoked"
 	EventInviteLinkCreated = "invite_link.created"
@@ -37,7 +49,9 @@ const (
 )
 
 var WebhookEvents = []string{
-	EventUserCreated , EventUserDisabled , EventUserDeleted ,
+	EventUserCreated , EventUserDisabled , EventUserDeleted , EventUserDataCopied ,
+	EventUserExported , EventUserImported ,
+	EventMirrorCreated , EventMirrorDeleted ,
 	EventAPIKeyCreated , EventAPIKeyRevoked ,
 	EventInviteLinkCreated , EventInviteLinkRevoked ,
 	EventJobFailed ,
@@ -130,8 +144,9 @@ func ValidWebhook( name string , url string , events []string ) ( result bool ) 
 
 // ValidWebhookName is the name half of ValidWebhook, for a rename.
 func ValidWebhookName( name string ) ( result bool ) {
-	trimmed := strings.TrimSpace( name )
-	result = len( trimmed ) >= 1 && len( trimmed ) <= webhookNameMax
+	// Characters, not bytes: an 80-letter name in another script is still 80.
+	length := utf8.RuneCountInString( strings.TrimSpace( name ) )
+	result = length >= 1 && length <= webhookNameMax
 	return
 }
 
@@ -139,7 +154,8 @@ func ValidWebhookName( name string ) ( result bool ) {
 // webhooks.CheckURL's job here too.
 func ValidWebhookTarget( target WebhookTarget ) ( result bool ) {
 	url , events := target.URL , target.Events
-	if len( url ) < 1 || len( url ) > webhookURLMax || len( events ) == 0 { return }
+	length := utf8.RuneCountInString( url )
+	if length < 1 || length > webhookURLMax || len( events ) == 0 { return }
 	for _ , event := range events {
 		known := event == WebhookAllEvents
 		for _ , candidate := range WebhookEvents {
@@ -153,13 +169,13 @@ func ValidWebhookTarget( target WebhookTarget ) ( result bool ) {
 
 // CreateWebhook returns the signing secret exactly once, like a key: it can
 // be recovered by the server, but no route ever shows it again.
-func CreateWebhook( store *db.Store , secret_key string , name string , url string , events []string , created_by uint64 ) ( secret string , hook *Webhook , err error ) {
+func CreateWebhook( store *db.Store , name string , url string , events []string , created_by uint64 ) ( secret string , hook *Webhook , err error ) {
 	if ValidWebhook( name , url , events ) == false {
 		err = ErrBadWebhook
 		return
 	}
 	secret = "whsec_" + encryption.GenerateURLToken( 24 )
-	sealed , err := encryption.ChaChaEncryptString( secret_key , secret )
+	sealed , err := encryption.ChaChaEncryptString( encryption.SubKey( store.Root() , encryption.PurposeWebhooks ) , secret )
 	if err != nil { return }
 	hook = &Webhook{
 		ID:        encryption.GenerateURLToken( 12 ),
@@ -178,8 +194,15 @@ func CreateWebhook( store *db.Store , secret_key string , name string , url stri
 }
 
 // OpenWebhookSecret is the signing secret in the clear, for the sender.
-func OpenWebhookSecret( hook *Webhook , secret_key string ) ( secret string , err error ) {
-	secret , err = encryption.ChaChaDecryptBase64String( secret_key , hook.Secret )
+func OpenWebhookSecret( store *db.Store , hook *Webhook ) ( secret string , err error ) {
+	secret , err = openWebhookSecretWith( store.Root() , hook )
+	return
+}
+
+// openWebhookSecretWith opens a webhook's secret with root, the key of the
+// database the webhook is stored in.
+func openWebhookSecretWith( root string , hook *Webhook ) ( secret string , err error ) {
+	secret , err = encryption.ChaChaDecryptBase64String( encryption.SubKey( root , encryption.PurposeWebhooks ) , hook.Secret )
 	return
 }
 
@@ -276,9 +299,9 @@ func SetWebhookTarget( store *db.Store , webhook_id string , target WebhookTarge
 // and cannot come back. Each attempt is signed as it is sent, so a receiver
 // that refuses deliveries until it has the new secret gets them on a retry.
 // db.ErrNotFound when there is no such endpoint or it is deleted.
-func RotateWebhookSecret( store *db.Store , secret_key string , webhook_id string ) ( secret string , err error ) {
+func RotateWebhookSecret( store *db.Store , webhook_id string ) ( secret string , err error ) {
 	fresh := "whsec_" + encryption.GenerateURLToken( 24 )
-	sealed , err := encryption.ChaChaEncryptString( secret_key , fresh )
+	sealed , err := encryption.ChaChaEncryptString( encryption.SubKey( store.Root() , encryption.PurposeWebhooks ) , fresh )
 	if err != nil { return }
 	err = store.UpdateValue( db.BucketWebhooks , []byte( webhook_id ) ,
 		func() any { return &Webhook{} } ,
@@ -312,11 +335,13 @@ func DeleteWebhook( store *db.Store , webhook_id string , actor_id uint64 ) ( er
 // RestoreWebhook undoes DeleteWebhook, or returns ErrRestoreGone,
 // ErrRestoreForbidden or ErrRestoreExpired.
 func RestoreWebhook( store *db.Store , webhook_id string , actor_id uint64 , actor_is_admin bool ) ( hook *Webhook , err error ) {
+	owner_id , err := OwnerID( store )
+	if err != nil { return }
 	err = store.UpdateValue( db.BucketWebhooks , []byte( webhook_id ) ,
 		func() any { return &Webhook{} } ,
 		func( item any ) ( mutate_err error ) {
 			hook = item.( *Webhook )
-			mutate_err = hook.unmarkDeleted( actor_id , actor_is_admin )
+			mutate_err = hook.unmarkDeleted( actor_id , actor_is_admin , owner_id )
 			return
 		} )
 	if errors.Is( err , db.ErrNotFound ) { err = ErrRestoreGone }
@@ -326,10 +351,14 @@ func RestoreWebhook( store *db.Store , webhook_id string , actor_id uint64 , act
 
 // newWebhookDelivery builds the outbox row. data carries ids and names only,
 // the same rule as a log entry's detail: this leaves the server.
-func newWebhookDelivery( webhook_id string , event string , data map[string]any ) ( delivery *WebhookDelivery , err error ) {
+func newWebhookDelivery( webhook_id string , event string , data map[string]any , actor map[string]any ) ( delivery *WebhookDelivery , err error ) {
 	now := time.Now().UTC()
 	id := encryption.GenerateURLToken( 12 )
-	body , err := json.Marshal( map[string]any{ "id": id , "event": event , "created_at": now , "data": data } )
+	payload := map[string]any{ "id": id , "event": event , "created_at": now , "data": data }
+	// Who did it (portal contract v3): actor_user_id, actor_name, and for a
+	// key actor_key_id and actor_key_name. Absent when nobody did (a job).
+	if actor != nil { payload[ "actor" ] = actor }
+	body , err := json.Marshal( payload )
 	if err != nil { return }
 	delivery = &WebhookDelivery{
 		ID:            id,
@@ -379,11 +408,18 @@ func ResendWebhookDelivery( store *db.Store , webhook_id string , delivery_id st
 // EnqueueWebhookEvent writes one delivery per endpoint that wants the event,
 // and says how many.
 func EnqueueWebhookEvent( store *db.Store , event string , data map[string]any ) ( queued int , err error ) {
+	queued , err = EnqueueWebhookEventAs( store , event , data , nil )
+	return
+}
+
+// EnqueueWebhookEventAs is EnqueueWebhookEvent saying who did it: actor goes
+// in each payload as "actor".
+func EnqueueWebhookEventAs( store *db.Store , event string , data map[string]any , actor map[string]any ) ( queued int , err error ) {
 	hooks , err := ListWebhooks( store )
 	if err != nil { return }
 	for _ , hook := range hooks {
 		if hook.Wants( event ) == false { continue }
-		delivery , build_err := newWebhookDelivery( hook.ID , event , data )
+		delivery , build_err := newWebhookDelivery( hook.ID , event , data , actor )
 		if build_err != nil {
 			err = build_err
 			return
@@ -397,7 +433,7 @@ func EnqueueWebhookEvent( store *db.Store , event string , data map[string]any )
 // EnqueueWebhookTest queues a test event for one endpoint, whatever it
 // subscribes to.
 func EnqueueWebhookTest( store *db.Store , hook *Webhook ) ( err error ) {
-	delivery , err := newWebhookDelivery( hook.ID , EventWebhookTest , map[string]any{ "webhook_id": hook.ID } )
+	delivery , err := newWebhookDelivery( hook.ID , EventWebhookTest , map[string]any{ "webhook_id": hook.ID } , nil )
 	if err != nil { return }
 	err = store.Put( db.BucketWebhookDeliveries , []byte( delivery.ID ) , delivery )
 	return

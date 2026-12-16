@@ -17,6 +17,7 @@ package config
 import (
 	errors "errors"
 	fmt "fmt"
+	fs "io/fs"
 	os "os"
 	filepath "path/filepath"
 	runtime "runtime"
@@ -140,13 +141,31 @@ func MarkRotation( app_dir string ) ( err error ) {
 
 // FinishRotationData moves the staged database and log files into place. A
 // file already moved is simply not there to move, so this can be repeated.
+// RotationDatabases is the folder, inside the rotation folder, that holds the
+// re-encrypted databases at their paths relative to the app dir.
+const RotationDatabases = "databases"
+
 func FinishRotationData( app_dir string , database_path string , logs_dir string ) ( err error ) {
 	directory := RotationDir( app_dir )
-	staged := filepath.Join( directory , filepath.Base( database_path ) )
-	if isFile( staged ) {
-		if err = os.Rename( staged , database_path ); err != nil { return }
-		syncDir( filepath.Dir( database_path ) )
-	}
+	// Each staged database is at its path relative to the app dir:
+	// control.db, instances/<iid>/app.db, or app.db from before instances.
+	databases := filepath.Join( directory , RotationDatabases )
+	err = filepath.WalkDir( databases , func( name string , entry fs.DirEntry , walk_err error ) ( visit_err error ) {
+		if walk_err != nil {
+			if errors.Is( walk_err , fs.ErrNotExist ) { return }
+			visit_err = walk_err
+			return
+		}
+		if entry.Type().IsRegular() == false { return }
+		relative , visit_err := filepath.Rel( databases , name )
+		if visit_err != nil { return }
+		live := filepath.Join( app_dir , relative )
+		if relative == filepath.Base( database_path ) { live = database_path }
+		if visit_err = os.Rename( name , live ); visit_err != nil { return }
+		syncDir( filepath.Dir( live ) )
+		return
+	} )
+	if err != nil { return }
 	staged_logs := filepath.Join( directory , LogsDirName )
 	entries , read_err := os.ReadDir( staged_logs )
 	if read_err != nil { return }
@@ -285,8 +304,8 @@ type secretState struct {
 //     config.yaml must match it (an interrupted migration) and is removed;
 //     a different one stops everything.
 //   - server.secret_key and no secret.key: an older config.yaml. Move it.
-//   - neither: a fresh install gets a new key. One with a database does not
-//     -- a new key cannot read it, so the old one has to come back.
+//   - neither: a fresh install gets a new key. One with data (control.db,
+//     instances/ or the older app.db) does not -- a new key cannot read it, so the old one has to come back.
 //
 // Inside the container nothing is written: config/ belongs to the host, and
 // docker/run.sh does the move there before it starts anything.
@@ -324,10 +343,10 @@ func resolveSecret( file *File , config_path string , database_path string ) ( s
 		err = fmt.Errorf( "no secret key at %s -- docker/run.sh mounts the project's config/secret.key there" , secret_path )
 		return
 	}
-	if isFile( database_path ) {
+	if found , has_data := hasData( filepath.Dir( database_path ) , database_path ); has_data {
 		err = fmt.Errorf(
 			"no secret key at %s, and %s exists.\n"+
-				"  Restore secret.key from your backup -- a new key cannot read existing data." , secret_path , database_path )
+				"  Restore secret.key from your backup -- a new key cannot read existing data." , secret_path , found )
 		return
 	}
 	state.Key = GenerateSecret()

@@ -28,9 +28,10 @@ var (
 // PushApp is a virtual app inside iPB: a doorbell, a server alert. Each has its
 // own token, name, icon and sound, and each person can mute it on its own.
 //
-// The token is "<id>.<secret>" with only the sha256 of the secret stored, the
-// same shape and the same reasoning as an API key: one fetch by id, one
-// comparison, and a 192 bit secret needs no bcrypt. A token can do exactly one
+// The token is "<iid>.<id>.<secret>" with only the sha256 of the secret stored,
+// the same shape and the same reasoning as an API key: one fetch by id, one
+// comparison, and a 192 bit secret needs no bcrypt. One from before instances
+// has no iid, and works until the owner ends legacy credentials. A token can do exactly one
 // thing, which is send as this app, so losing one costs nothing else.
 type PushApp struct {
 	ID        string    `json:"id"`
@@ -83,7 +84,7 @@ func CreatePushApp( store *db.Store , owner_id uint64 , name string ) ( app *Pus
 		app = nil
 		return
 	}
-	token = app.ID + "." + secret
+	token = joinCredential( store , app.ID , secret )
 	return
 }
 
@@ -120,7 +121,7 @@ func ListPushApps( store *db.Store ) ( apps []*PushApp , err error ) {
 // AuthenticateAppToken is the send route's whole idea of who is calling. Every
 // way of being wrong gets the same error.
 func AuthenticateAppToken( store *db.Store , token string ) ( app *PushApp , err error ) {
-	app_id , secret , ok := splitCredential( strings.TrimSpace( token ) )
+	app_id , secret , ok := splitCredential( store , strings.TrimSpace( token ) )
 	if ok == false {
 		err = ErrAppToken
 		return
@@ -176,7 +177,7 @@ func RotatePushAppToken( store *db.Store , app_id string ) ( token string , err 
 		return
 	} )
 	if err != nil { return }
-	token = app_id + "." + secret
+	token = joinCredential( store , app_id , secret )
 	return
 }
 
@@ -191,8 +192,10 @@ func DeletePushApp( store *db.Store , app_id string , actor_id uint64 ) ( err er
 }
 
 func RestorePushApp( store *db.Store , app_id string , actor_id uint64 , actor_is_admin bool ) ( err error ) {
+	owner_id , err := OwnerID( store )
+	if err != nil { return }
 	err = updatePushApp( store , app_id , func( app *PushApp ) ( mutate_err error ) {
-		mutate_err = app.unmarkDeleted( actor_id , actor_is_admin )
+		mutate_err = app.unmarkDeleted( actor_id , actor_is_admin , owner_id )
 		return
 	} )
 	return

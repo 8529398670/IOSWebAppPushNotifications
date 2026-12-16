@@ -206,8 +206,10 @@ func DeletePushGroup( store *db.Store , group_id string , actor_id uint64 ) ( er
 
 func RestorePushGroup( store *db.Store , group_id string , actor_id uint64 , actor_is_admin bool ) ( err error ) {
 	err = store.Write( func( tx *db.Tx ) ( tx_err error ) {
+		owner_id , tx_err := ownerIDTx( tx )
+		if tx_err != nil { return }
 		tx_err = updatePushGroupTx( tx , group_id , func( group *PushGroup ) ( mutate_err error ) {
-			mutate_err = group.unmarkDeleted( actor_id , actor_is_admin )
+			mutate_err = group.unmarkDeleted( actor_id , actor_is_admin , owner_id )
 			return
 		} )
 		return

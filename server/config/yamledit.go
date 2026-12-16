@@ -706,6 +706,8 @@ func encodeScalar( value any , style yaml.Style ) ( encoded string , err error )
 		encoded = strconv.FormatBool( typed )
 	case int:
 		encoded = strconv.Itoa( typed )
+	case int64:
+		encoded = strconv.FormatInt( typed , 10 )
 	case string:
 		encoded = encodeString( typed , style )
 	default:

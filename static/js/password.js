@@ -1,4 +1,4 @@
-// Password sign-in: the form on the signed-out page, and the panel where a
+// Password sign-in: the form on the signed-out page, and the Account card where a
 // signed-in person sets a password. Both exist only while the owner has
 // auth.passwords on, and the server says so.
 //
@@ -11,6 +11,14 @@
 // changing either makes everyone's password stop working.
 const Password = {
   MIN_LENGTH: 12,
+  // Which field each refusal of the panel's form is about.
+  fields: {
+    password_too_short: "password-new",
+    password_mismatch: "password-confirm",
+    bad_username: "password-username",
+    username_taken: "password-username",
+    two_factor_wrong: "password-code",
+  },
   ITERATIONS: 600000,
   options: null,
   me: null,
@@ -55,14 +63,12 @@ const Password = {
       return; // Links still work; the form just is not offered.
     }
     Dom.show( Dom.get( "password-login" ) , true );
-    Dom.get( "password-login-form" ).addEventListener( "submit" , this.onLogin.bind( this ) );
+    Dom.onSubmit( Dom.get( "password-login-form" ) , this.onLogin.bind( this ) );
   },
 
   async onLogin( event ) {
     event.preventDefault();
-    const button = Dom.get( "password-login-button" );
     const username = this.normalizeUsername( Dom.get( "login-username" ).value );
-    button.disabled = true;
     try {
       const digest = await this.digest( username , Dom.get( "login-password" ).value );
       const result = await Api.passwordLogin( username , digest );
@@ -73,7 +79,6 @@ const Password = {
       }
       window.location.replace( "/" );
     } catch ( error ) {
-      button.disabled = false;
       App.showError( error.message );
     }
   },
@@ -82,10 +87,10 @@ const Password = {
 
   init( me ) {
     this.me = me;
-    if ( !me.passwords_enabled || me.password_blocked || me.auth !== "session" ) return;
+    if ( !me.passwords_enabled || me.password_blocked || me.auth !== "session" || App.isSeat( me ) ) return;
     Dom.show( Dom.get( "password-panel" ) , true );
     Dom.onSubmit( Dom.get( "password-form" ) , this.onSave.bind( this ) );
-    Dom.get( "password-remove-button" ).addEventListener( "click" , this.onRemove.bind( this ) );
+    Dom.onPress( Dom.get( "password-remove-button" ) , this.onRemove.bind( this ) );
     Dom.get( "password-username" ).value = me.username;
     this.render();
   },
@@ -107,12 +112,16 @@ const Password = {
     event.preventDefault();
     const username = this.normalizeUsername( Dom.get( "password-username" ).value );
     const password = Dom.get( "password-new" ).value;
+    // Mending one field can settle a problem shown on another.
+    [ "password-username" , "password-new" , "password-confirm" , "password-code" ].forEach( function ( id ) {
+      Dom.clearFieldError( Dom.get( id ) );
+    } );
     if ( password.length < this.MIN_LENGTH ) {
-      App.showError( "password_too_short" );
+      App.showFieldError( "password_too_short" , this.fields );
       return;
     }
     if ( password !== Dom.get( "password-confirm" ).value ) {
-      App.showError( "password_mismatch" );
+      App.showFieldError( "password_mismatch" , this.fields );
       return;
     }
     try {
@@ -123,7 +132,7 @@ const Password = {
       Dom.get( "password-username" ).value = username;
       this.saved();
     } catch ( error ) {
-      App.showError( error.message );
+      App.showFieldError( error.message , this.fields );
     }
   },
 
@@ -135,7 +144,7 @@ const Password = {
       this.me.has_password = false;
       this.saved();
     } catch ( error ) {
-      App.showError( error.message );
+      App.showFieldError( error.message , this.fields );
     }
   },
 

@@ -35,6 +35,7 @@ import (
 
 	kyberk2so "github.com/symbolicsoft/kyber-k2so"
 	bcrypt "golang.org/x/crypto/bcrypt"
+	blake2b "golang.org/x/crypto/blake2b"
 	chacha "golang.org/x/crypto/chacha20poly1305"
 	curve25519 "golang.org/x/crypto/curve25519"
 	secretbox "golang.org/x/crypto/nacl/secretbox"
@@ -112,14 +113,32 @@ func ConstantTimeEqual( a string , b string ) ( result bool ) {
 }
 
 // ---------------------------------------------------------------------------
-// bcrypt -- for one-time login secrets
+// bcrypt -- for login-link secrets
 // ---------------------------------------------------------------------------
 
-// BcryptHash is used on login-link secrets, which are redeemed at most once.
-// The cost is paid on a single redemption rather than on every request, so
-// bcrypt's slowness buys real protection here without hurting throughput.
+// bcryptCost is what every hash here is made with, the same as the Python
+// template's. A hash records its own cost, so one made at an older cost still
+// verifies.
+const bcryptCost = 12
+
+// bcryptCostInUse is bcryptCost, except in a test binary that called
+// UseCheapBcryptForTests.
+var bcryptCostInUse = bcryptCost
+
+// UseCheapBcryptForTests drops the cost to bcrypt's minimum for the rest of
+// the process. Test packages that sign in many times call it from TestMain;
+// production code never does. A hash keeps its own cost, so nothing a test
+// stores at the cheap cost reaches a real database.
+func UseCheapBcryptForTests() {
+	bcryptCostInUse = bcrypt.MinCost
+}
+
+// BcryptHash is used on login-link secrets. The cost is paid once per
+// sign-in through a link (a link can allow several) rather than on every
+// request, and sign-ins have their own rate budget, so bcrypt's slowness buys
+// real protection here without hurting throughput.
 func BcryptHash( plain_text string ) ( result string , err error ) {
-	hashed , err := bcrypt.GenerateFromPassword( []byte( plain_text ) , bcrypt.DefaultCost )
+	hashed , err := bcrypt.GenerateFromPassword( []byte( plain_text ) , bcryptCostInUse )
 	if err != nil { return }
 	result = string( hashed )
 	return
@@ -214,6 +233,33 @@ func GenerateKeyHex() ( key_hex string ) {
 // needs. The prefix keeps this hash from matching any other use of the key.
 func KeyFingerprint( key_hex string ) ( result string ) {
 	result = Sha256Hex( "key-fingerprint-v1:" + key_hex )[ :16 ]
+	return
+}
+
+// The purposes secret.key is put to. Each seals with its own key, derived
+// from secret.key by SubKey, so a value sealed for one never opens as another:
+// a session cookie is not a log line, and a log line is not a database record.
+const (
+	PurposeDB       = "db"       // database records (server/db)
+	PurposeLogs     = "logs"     // activity log lines (server/logs)
+	PurposeCookie   = "cookie"   // the session cookie (server/security)
+	PurposeTOTP     = "totp"     // two-factor secrets, inside the user record
+	PurposeFiles    = "files"    // each uploaded file's own key, inside its record
+	PurposeWebhooks = "webhooks" // each webhook's signing secret, inside its record
+	PurposePush     = "push"     // the private half of the push signing keys, inside its record
+)
+
+// SubKey is the key one purpose seals with: keyed BLAKE2b-256 of a label,
+// with secret.key as the key. It is one-way, so a subkey that leaks gives away
+// neither secret.key nor any other purpose's key. A key that is not 32 bytes
+// of hex gives "", which every function here refuses with ErrBadKey.
+func SubKey( key_hex string , purpose string ) ( result string ) {
+	key , err := decodeKey( key_hex )
+	if err != nil { return }
+	mac , err := blake2b.New256( key[ : ] )
+	if err != nil { return }
+	mac.Write( []byte( "webserver subkey v1: " + purpose ) )
+	result = hex.EncodeToString( mac.Sum( nil ) )
 	return
 }
 

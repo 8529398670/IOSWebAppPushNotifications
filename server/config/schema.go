@@ -55,6 +55,10 @@ type KeySchema struct {
 	// the end of its line, for EditYAML when it adds the key to a file.
 	commentAbove  []string
 	commentInline string
+	// wide is an int key held in an int64 (transfer.max_bytes): its values
+	// may pass the 32-bit range, which an int on a 32-bit build target
+	// cannot hold.
+	wide bool
 }
 
 // SectionSchema is one top-level section and its keys.
@@ -182,6 +186,7 @@ func buildSchema( raw []byte ) ( sections []SectionSchema , err error ) {
 				commentAbove:  own,
 				commentInline: inline,
 			}
+			_ , key.wide = values[ path ].( int64 )
 			if key.Mode == "" {
 				key.Mode = ModeRestart
 			}
@@ -284,7 +289,7 @@ func fieldTypes() ( types map[string]string ) {
 		switch field.Kind() {
 		case reflect.Bool:
 			types[ path ] = "bool"
-		case reflect.Int:
+		case reflect.Int , reflect.Int64:
 			types[ path ] = "int"
 		case reflect.String:
 			types[ path ] = "string"
@@ -386,8 +391,14 @@ func Coerce( key KeySchema , value any ) ( typed any , err error ) {
 			number = int64( raw )
 		case int:
 			number = int64( raw )
+		case int64:
+			number = raw
 		default:
 			err = bad( "a whole number" )
+			return
+		}
+		if key.wide {
+			typed = number
 			return
 		}
 		if number < -1 << 31 || number > 1 << 31 - 1 {
@@ -454,12 +465,12 @@ func ParseValue( key KeySchema , text string ) ( typed any , err error ) {
 		}
 		typed = flag
 	case "int":
-		number , parse_err := strconv.Atoi( strings.TrimSpace( text ) )
+		number , parse_err := strconv.ParseInt( strings.TrimSpace( text ) , 10 , 64 )
 		if parse_err != nil {
 			err = fmt.Errorf( "%s must be a whole number" , key.Path )
 			return
 		}
-		typed = number
+		typed , err = Coerce( key , number )
 	case "list":
 		trimmed := strings.TrimSpace( text )
 		var items []any

@@ -106,7 +106,7 @@ func TestEditYAMLEveryKeyRoundTrip( t *testing.T ) {
 func comments( raw []byte ) ( result string ) {
 	var kept []string
 	for _ , line := range strings.Split( string( raw ) , "\n" ) {
-		if at := strings.Index( line , "#" ); at >= 0 {
+		if at := commentStart( line ); at >= 0 {
 			kept = append( kept , line[ at: ] )
 		}
 	}
@@ -119,9 +119,14 @@ func sampleValue( key KeySchema ) ( value any ) {
 	special := map[string]any{
 		"server.public_url":      "https://app.example.com",
 		"push.vapid_subject":     "mailto:ops@example.com",
+		"app.repo":               "https://github.com/you/app",
+		"app.accent":             "#7ab8ef",
+		"app.initials":           "TB",
+		"app.look":               "style2",
 		"server.trusted_proxies": []string{ "10.0.0.0/8" },
 		"server.proxy_header":    "X-Real-IP",
 		"server.maintenance":     "read_only",
+		"server.live_reload":     "always",
 		"server.host":            "0.0.0.0",
 		"server.port":            9999,
 		"logs.max_file_mb":       10,
@@ -143,11 +148,32 @@ func sampleValue( key KeySchema ) ( value any ) {
 	case "bool":
 		value = key.Default.( bool ) == false
 	case "int":
-		value = key.Default.( int ) + 1
+		if wide , is_wide := key.Default.( int64 ); is_wide {
+			value = wide + 1
+		} else {
+			value = key.Default.( int ) + 1
+		}
 	case "string":
 		value = key.Default.( string ) + "-changed"
 	case "list":
 		value = []string{ "x" }
+	}
+	return
+}
+
+// commentStart is where a line's comment begins, or -1: a # outside quotes
+// (a color such as app.accent's "#7ab8ef" is a value, not a comment).
+func commentStart( line string ) ( result int ) {
+	result = -1
+	quoted := false
+	for at , char := range line {
+		switch {
+		case char == '"':
+			quoted = !quoted
+		case char == '#' && quoted == false:
+			result = at
+			return
+		}
 	}
 	return
 }

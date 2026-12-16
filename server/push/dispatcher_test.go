@@ -13,6 +13,7 @@ import (
 
 	config "ipb/server/config"
 	db "ipb/server/db"
+	instances "ipb/server/instances"
 	models "ipb/server/models"
 )
 
@@ -74,7 +75,12 @@ func newFixture( t *testing.T , service *fakeService ) ( built *fixture ) {
 	app , _ , err := models.CreatePushApp( store , user.ID , "Doorbell" )
 	if err != nil { t.Fatal( err ) }
 
-	dispatcher := New( store , config.NewStaticHolder( cfg ) )
+	dispatcher := New( nil , config.NewStaticHolder( cfg ) )
+	dispatcher.each = func( visit func( instance instances.Instance , store *db.Store ) error ) ( failures map[string]error ) {
+		failures = map[string]error{}
+		if visit_err := visit( instances.Instance{ IID: "one" } , store ); visit_err != nil { failures[ "one" ] = visit_err }
+		return
+	}
 	dispatcher.client = service.server.Client()
 	dispatcher.allow = func( string ) bool { return true }
 	built = &fixture{ store: store , dispatcher: dispatcher , app: app , user: user }

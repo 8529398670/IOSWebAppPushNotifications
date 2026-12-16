@@ -43,7 +43,32 @@ var (
 	// ErrLocked: a key that cannot be changed from here -- docker.* and
 	// build.* inside the container, and what the image pins.
 	ErrLocked = errors.New( "this setting cannot be changed from inside the container" )
+	// ErrFileOnly: a key that names a path, which only config.yaml may set
+	// (see FileOnly).
+	ErrFileOnly = errors.New( "this setting names a path, so it can only be changed in config.yaml" )
 )
+
+// fileOnlyKeys are the keys that name a path on disk. The Settings screen
+// never changes them, inside a container or out: a path decides what the
+// server reads, writes or serves, so letting a web session pick one turns a
+// stolen owner session into reading secret.key -- server.static_dir is served
+// to anyone, without signing in. The person with the file in front of them
+// can still change any of these by editing it. Add a key here when you add
+// a path-typed key to defaults.yaml; schema_test.go fails until you do.
+var fileOnlyKeys = map[string]bool{
+	"server.app_dir":       true,
+	"server.static_dir":    true,
+	"server.language_file": true,
+	"docker.data_dir":      true,
+	"build.output_dir":     true,
+}
+
+// FileOnly is true for a key the Settings screen never changes (see
+// fileOnlyKeys).
+func FileOnly( key KeySchema ) ( result bool ) {
+	result = fileOnlyKeys[ key.Path ]
+	return
+}
 
 // ConflictError: config.yaml changed since the client read it.
 type ConflictError struct {
@@ -210,16 +235,31 @@ func liveConfig( boot *Config , boot_file *File , file *File ) ( next *Config ) 
 	next.MCPEnabled = file.Server.MCP
 	next.Maintenance = file.Server.Maintenance
 	next.Announcement = file.Server.Announcement
+	next.Repo = cleanRepo( file.App.Repo )
+	next.Description = file.App.Description
+	next.Accent = file.App.Accent
+	next.Initials = file.App.Initials
+	next.Look = file.App.Look
+	next.ShowAbout = file.App.ShowAbout
 	next.MetricsEnabled = file.Metrics.Enabled
 
 	next.SessionTTL = seconds( file.Auth.SessionTTLSeconds )
 	next.SessionMaxAge = seconds( file.Auth.SessionMaxAgeSeconds )
 	next.LoginTokenTTL = seconds( file.Auth.LoginTokenTTLSeconds )
+	next.MultiUseLoginTokenTTL = seconds( file.Auth.MultiUseLoginTokenTTLSeconds )
 	next.APIKeysEnabled = file.Auth.APIKeys
+	next.PortalEnabled = file.Auth.Portal
 	next.PasswordsEnabled = file.Auth.Passwords
 	next.TwoFactorEnabled = file.Auth.TwoFactor
 	next.InviteLinksEnabled = file.Auth.InviteLinks
 	next.APIKeyTTL = seconds( file.Auth.APIKeyTTLSeconds )
+
+	// max_open is [restart]: the pool is sized once.
+	next.Instances.OwnerTwoFactorRequired = file.Instances.OwnerTwoFactorRequired
+	next.Instances.PurgeAfter = time.Duration( file.Instances.PurgeAfterDays ) * 24 * time.Hour
+	next.Instances.DefaultMaxAccounts = file.Instances.DefaultMaxAccounts
+	next.Instances.DefaultStorageBytes = int64( file.Instances.DefaultStorageBytes )
+	next.Instances.DefaultRequestsPerMinute = file.Instances.DefaultRequestsPerMinute
 
 	next.Logs.RetentionDays = file.Logs.RetentionDays
 	next.Logs.MaxTotalBytes = int64( file.Logs.MaxTotalMB ) * 1024 * 1024
@@ -238,6 +278,7 @@ func liveConfig( boot *Config , boot_file *File , file *File ) ( next *Config ) 
 	next.Files.MaxFileBytes = int64( file.Files.MaxFileBytes )
 	next.Files.QuotaBytesPerUser = int64( file.Files.QuotaBytesPerUser )
 	next.Files.AbandonedAfter = time.Duration( file.Files.AbandonedUploadHours ) * time.Hour
+	next.Transfer.MaxBytes = file.Transfer.MaxBytes
 	next.Backups.Enabled = file.Backups.Enabled
 	next.Backups.Interval = time.Duration( file.Backups.IntervalHours ) * time.Hour
 	next.Backups.Keep = file.Backups.Keep
@@ -346,6 +387,10 @@ func EditChanges( raw []byte , changes map[string]any , label string , from_serv
 		for _ , key := range section.Keys {
 			value , submitted := changes[ key.Path ]
 			if submitted == false { continue }
+			if from_server && FileOnly( key ) {
+				err = fmt.Errorf( "%s: %w" , key.Path , ErrFileOnly )
+				return
+			}
 			if from_server && Locked( key ) {
 				err = fmt.Errorf( "%s: %w" , key.Path , ErrLocked )
 				return
@@ -385,11 +430,15 @@ func EditChanges( raw []byte , changes map[string]any , label string , from_serv
 	return
 }
 
-// Locked is true for a key that cannot be changed from inside the container:
-// docker.* and build.* (a compromised container must not be able to choose
-// what docker/run.sh mounts and chowns on the host next time), and the keys
-// the image pins.
+// Locked is true for a key the Settings screen cannot change: a file-only
+// key (see FileOnly) anywhere, and inside the container docker.* and build.*
+// (a compromised container must not be able to choose what docker/run.sh
+// mounts and chowns on the host next time), and the keys the image pins.
 func Locked( key KeySchema ) ( locked bool ) {
+	if FileOnly( key ) {
+		locked = true
+		return
+	}
 	if InContainer() == false { return }
 	locked = key.Mode == ModeScripts || pinnedKey( key.Path )
 	return
@@ -539,6 +588,8 @@ type KeyState struct {
 	Running        any  `json:"running"`
 	// Locked: not editable here (see Locked).
 	Locked bool `json:"locked"`
+	// FileOnly: a path, set only in config.yaml (see FileOnly). Locked too.
+	FileOnly bool `json:"file_only" jsonschema_description:"A path: change it in config.yaml, never here."`
 }
 
 type SectionState struct {
@@ -552,7 +603,7 @@ type SectionState struct {
 type Snapshot struct {
 	File        string         `json:"file"`
 	SecretFile  string         `json:"secret_file"`
-	Version     string         `json:"version"`
+	Version     string         `json:"version" jsonschema_description:"Send it back when saving: a changed file is refused with a 409."`
 	Writable    bool           `json:"writable"`
 	Stale       bool           `json:"stale"`
 	InContainer bool           `json:"in_container"`
@@ -608,6 +659,7 @@ func ( holder *Holder ) Snapshot() ( snapshot Snapshot , err error ) {
 				PendingRestart: pending,
 				Running:        running[ key.Path ],
 				Locked:         Locked( key ),
+				FileOnly:       FileOnly( key ),
 			} )
 		}
 		snapshot.Sections = append( snapshot.Sections , state )

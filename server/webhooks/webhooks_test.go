@@ -18,6 +18,7 @@ import (
 	config "ipb/server/config"
 	db "ipb/server/db"
 	encryption "ipb/server/encryption"
+	instances "ipb/server/instances"
 	models "ipb/server/models"
 )
 
@@ -74,8 +75,11 @@ func TestCheckURLMatchesTheSharedCases( t *testing.T ) {
 	}
 }
 
-// fixture is a store, a dispatcher, and a receiver that answers with status.
+// fixture is an instance's store (and the manager around it), a dispatcher,
+// and a receiver that answers with status.
 type fixture struct {
+	manager    *instances.Manager
+	iid        string
 	store      *db.Store
 	cfg        *config.Config
 	dispatcher *Dispatcher
@@ -89,19 +93,39 @@ type fixture struct {
 	bodies   []string
 }
 
-func newFixture( t *testing.T , allow_private bool ) ( result *fixture ) {
+func testConfig( t *testing.T , allow_private bool ) ( cfg *config.Config ) {
 	t.Helper()
-	cfg := &config.Config{
-		DatabasePath: filepath.Join( t.TempDir() , "test.db" ),
+	directory := t.TempDir()
+	cfg = &config.Config{
+		AppDir:       directory,
+		DatabasePath: filepath.Join( directory , "test.db" ),
 		SecretKey:    testKey,
 		Webhooks:     config.WebhooksConfig{ Enabled: true , Timeout: 2 * time.Second , AllowPrivateTargets: allow_private },
+		Instances:    config.InstancesConfig{ MaxOpen: 2 },
 	}
-	store , err := db.Open( cfg )
-	if err != nil { t.Fatal( err ) }
-	t.Cleanup( func() { store.Close() } )
+	return
+}
 
-	result = &fixture{ store: store , cfg: cfg , status: 200 }
-	result.dispatcher = New( store , config.NewStaticHolder( cfg ) )
+func openManager( t *testing.T , cfg *config.Config ) ( manager *instances.Manager ) {
+	t.Helper()
+	manager , err := instances.Open( cfg )
+	if err != nil { t.Fatal( err ) }
+	t.Cleanup( func() { manager.Close() } )
+	return
+}
+
+func newFixture( t *testing.T , allow_private bool ) ( result *fixture ) {
+	t.Helper()
+	cfg := testConfig( t , allow_private )
+	manager := openManager( t , cfg )
+	instance , err := manager.Create( "North" )
+	if err != nil { t.Fatal( err ) }
+	store , release , err := manager.Acquire( instance.IID )
+	if err != nil { t.Fatal( err ) }
+	t.Cleanup( release )
+
+	result = &fixture{ manager: manager , iid: instance.IID , store: store , cfg: cfg , status: 200 }
+	result.dispatcher = New( manager , config.NewStaticHolder( cfg ) )
 	result.receiver = httptest.NewServer( http.HandlerFunc( func( writer http.ResponseWriter , request *http.Request ) {
 		body , _ := io.ReadAll( request.Body )
 		result.lock.Lock()
@@ -112,7 +136,7 @@ func newFixture( t *testing.T , allow_private bool ) ( result *fixture ) {
 		writer.WriteHeader( result.status )
 	} ) )
 	t.Cleanup( result.receiver.Close )
-	secret , hook , err := models.CreateWebhook( store , testKey , "Receiver" , result.receiver.URL+"/in?token=topsecret" , []string{ models.WebhookAllEvents } , 1 )
+	secret , hook , err := models.CreateWebhook( store , "Receiver" , result.receiver.URL+"/in?token=topsecret" , []string{ models.WebhookAllEvents } , 1 )
 	if err != nil { t.Fatal( err ) }
 	result.secret , result.hook = secret , hook
 	return
@@ -127,9 +151,9 @@ func ( item *fixture ) deliveries( t *testing.T ) ( rows []*models.WebhookDelive
 
 func TestSwitchedOffNothingIsQueuedOrSent( t *testing.T ) {
 	item := newFixture( t , true )
-	item.dispatcher.Emit( models.EventUserCreated , map[string]any{ "user_id": 7 } )
+	item.dispatcher.Emit( item.store , models.EventUserCreated , map[string]any{ "user_id": 7 } )
 	item.cfg.Webhooks.Enabled = false
-	item.dispatcher.Emit( models.EventUserDeleted , map[string]any{ "user_id": 7 } )
+	item.dispatcher.Emit( item.store , models.EventUserDeleted , map[string]any{ "user_id": 7 } )
 	if rows := item.deliveries( t ); len( rows ) != 1 { t.Fatalf( "%d deliveries, want only the one queued while on" , len( rows ) ) }
 	note , err := item.dispatcher.Run()
 	if err != nil || note != "switched off" { t.Fatalf( "%q %v" , note , err ) }
@@ -141,7 +165,7 @@ func TestSwitchedOffNothingIsQueuedOrSent( t *testing.T ) {
 
 func TestASentEventIsSignedAndMarkedDelivered( t *testing.T ) {
 	item := newFixture( t , true )
-	item.dispatcher.Emit( models.EventUserCreated , map[string]any{ "user_id": 7 } )
+	item.dispatcher.Emit( item.store , models.EventUserCreated , map[string]any{ "user_id": 7 } )
 	note , err := item.dispatcher.Run()
 	if err != nil || note != "sent 1, failed 0" { t.Fatalf( "%q %v" , note , err ) }
 
@@ -178,7 +202,7 @@ func TestASentEventIsSignedAndMarkedDelivered( t *testing.T ) {
 func TestAFailureWaitsItsBackoffAndIsEventuallyGivenUpOn( t *testing.T ) {
 	item := newFixture( t , true )
 	item.status = 500
-	item.dispatcher.Emit( models.EventUserDeleted , map[string]any{ "user_id": 7 } )
+	item.dispatcher.Emit( item.store , models.EventUserDeleted , map[string]any{ "user_id": 7 } )
 	if _ , err := item.dispatcher.Run(); err != nil { t.Fatal( err ) }
 
 	rows := item.deliveries( t )
@@ -197,7 +221,7 @@ func TestAFailureWaitsItsBackoffAndIsEventuallyGivenUpOn( t *testing.T ) {
 func TestARecoveredReceiverGetsTheSameBody( t *testing.T ) {
 	item := newFixture( t , true )
 	item.status = 503
-	item.dispatcher.Emit( models.EventUserDeleted , map[string]any{ "user_id": 7 } )
+	item.dispatcher.Emit( item.store , models.EventUserDeleted , map[string]any{ "user_id": 7 } )
 	item.dispatcher.Run()
 	row := item.deliveries( t )[ 0 ]
 	row.NextAttemptAt = time.Now().UTC().Add( -time.Second )
@@ -215,7 +239,7 @@ func TestARecoveredReceiverGetsTheSameBody( t *testing.T ) {
 func TestARedirectIsAFailureAndIsNotFollowed( t *testing.T ) {
 	item := newFixture( t , true )
 	item.status = 302
-	item.dispatcher.Emit( models.EventUserDeleted , nil )
+	item.dispatcher.Emit( item.store , models.EventUserDeleted , nil )
 	item.dispatcher.Run()
 	if len( item.requests ) != 1 { t.Fatalf( "followed it: %d requests" , len( item.requests ) ) }
 	if row := item.deliveries( t )[ 0 ]; row.LastError != "status 302" { t.Fatalf( "%+v" , row ) }
@@ -233,7 +257,7 @@ func TestTheDialerRefusesAPrivateAddress( t *testing.T ) {
 // turned off: the check at send time is what catches that.
 func TestASavedPrivateAddressIsRefusedAtSendTime( t *testing.T ) {
 	item := newFixture( t , false )
-	item.dispatcher.Emit( models.EventUserDeleted , nil )
+	item.dispatcher.Emit( item.store , models.EventUserDeleted , nil )
 	if _ , err := item.dispatcher.Run(); err != nil { t.Fatal( err ) }
 	row := item.deliveries( t )[ 0 ]
 	if row.Status != models.WebhookFailed || len( item.requests ) != 0 { t.Fatalf( "%+v" , row ) }
@@ -242,7 +266,7 @@ func TestASavedPrivateAddressIsRefusedAtSendTime( t *testing.T ) {
 func TestAFailureNeverQuotesTheURL( t *testing.T ) {
 	item := newFixture( t , true )
 	item.receiver.Close()
-	item.dispatcher.Emit( models.EventUserDeleted , nil )
+	item.dispatcher.Emit( item.store , models.EventUserDeleted , nil )
 	item.dispatcher.Run()
 	row := item.deliveries( t )[ 0 ]
 	if row.LastError == "" || strings.Contains( row.LastError , "topsecret" ) { t.Fatalf( "%q" , row.LastError ) }
@@ -250,7 +274,7 @@ func TestAFailureNeverQuotesTheURL( t *testing.T ) {
 
 func TestOnlyWantedEventsAreQueued( t *testing.T ) {
 	item := newFixture( t , true )
-	_ , _ , err := models.CreateWebhook( item.store , testKey , "Picky" , "https://example.com/in" , []string{ models.EventUserDeleted } , 1 )
+	_ , _ , err := models.CreateWebhook( item.store , "Picky" , "https://example.com/in" , []string{ models.EventUserDeleted } , 1 )
 	if err != nil { t.Fatal( err ) }
 	if queued , _ := models.EnqueueWebhookEvent( item.store , models.EventUserCreated , nil ); queued != 1 { t.Fatalf( "%d" , queued ) }
 	if queued , _ := models.EnqueueWebhookEvent( item.store , models.EventUserDeleted , nil ); queued != 2 { t.Fatalf( "%d" , queued ) }
@@ -260,7 +284,7 @@ func TestOnlyWantedEventsAreQueued( t *testing.T ) {
 
 func TestAnEndpointSwitchedOffAfterQueueingStopsItsDeliveries( t *testing.T ) {
 	item := newFixture( t , true )
-	item.dispatcher.Emit( models.EventUserDeleted , nil )
+	item.dispatcher.Emit( item.store , models.EventUserDeleted , nil )
 	if err := models.SetWebhookEnabled( item.store , item.hook.ID , false ); err != nil { t.Fatal( err ) }
 	item.dispatcher.Run()
 	row := item.deliveries( t )[ 0 ]
@@ -269,16 +293,16 @@ func TestAnEndpointSwitchedOffAfterQueueingStopsItsDeliveries( t *testing.T ) {
 
 func TestANilDispatcherDropsEvents( t *testing.T ) {
 	var dispatcher *Dispatcher
-	dispatcher.Emit( models.EventUserDeleted , nil )
+	dispatcher.Emit( nil , models.EventUserDeleted , nil )
 }
 
 func TestEmitNudgesOnlyWhenSomethingWasQueued( t *testing.T ) {
 	item := newFixture( t , true )
 	nudges := 0
 	item.dispatcher.Nudge = func() { nudges += 1 }
-	item.dispatcher.Emit( models.EventUserDeleted , nil )
+	item.dispatcher.Emit( item.store , models.EventUserDeleted , nil )
 	if err := models.SetWebhookEnabled( item.store , item.hook.ID , false ); err != nil { t.Fatal( err ) }
-	item.dispatcher.Emit( models.EventUserDeleted , nil )
+	item.dispatcher.Emit( item.store , models.EventUserDeleted , nil )
 	if nudges != 1 { t.Fatalf( "%d" , nudges ) }
 }
 
@@ -302,4 +326,82 @@ func TestTLSIsStillVerified( t *testing.T ) {
 	if status , failure = send( trusting , hook , "s" , delivery ); status != http.StatusNoContent || failure != "" {
 		t.Fatalf( "%d %q" , status , failure )
 	}
+}
+
+// counter is a receiver that only counts what reaches it.
+type counter struct {
+	lock   sync.Mutex
+	bodies []string
+}
+
+func ( item *counter ) count() ( total int ) {
+	item.lock.Lock()
+	defer item.lock.Unlock()
+	total = len( item.bodies )
+	return
+}
+
+func newCounter( t *testing.T ) ( item *counter , address string ) {
+	t.Helper()
+	item = &counter{}
+	receiver := httptest.NewServer( http.HandlerFunc( func( writer http.ResponseWriter , request *http.Request ) {
+		body , _ := io.ReadAll( request.Body )
+		item.lock.Lock()
+		item.bodies = append( item.bodies , string( body ) )
+		item.lock.Unlock()
+		writer.WriteHeader( http.StatusOK )
+	} ) )
+	t.Cleanup( receiver.Close )
+	address = receiver.URL + "/in"
+	return
+}
+
+// Run delivers for control.db and for every instance, and an event only ever
+// goes to the endpoints of the database it was emitted into.
+func TestRunDeliversPerDatabaseAndNeverAcrossThem( t *testing.T ) {
+	cfg := testConfig( t , true )
+	manager := openManager( t , cfg )
+	dispatcher := New( manager , config.NewStaticHolder( cfg ) )
+
+	stores := map[string]*db.Store{ "control": manager.Control() }
+	for _ , name := range []string{ "a" , "b" } {
+		instance , err := manager.Create( name )
+		if err != nil { t.Fatal( err ) }
+		store , release , err := manager.Acquire( instance.IID )
+		if err != nil { t.Fatal( err ) }
+		t.Cleanup( release )
+		stores[ name ] = store
+	}
+	receivers := map[string]*counter{}
+	for name , store := range stores {
+		item , address := newCounter( t )
+		receivers[ name ] = item
+		if _ , _ , err := models.CreateWebhook( store , name , address , []string{ models.WebhookAllEvents } , 1 ); err != nil { t.Fatal( err ) }
+	}
+
+	dispatcher.Emit( stores[ "a" ] , models.EventUserCreated , map[string]any{ "user_id": 1 } )
+	note , err := dispatcher.Run()
+	if err != nil || note != "sent 1, failed 0" { t.Fatalf( "%q %v" , note , err ) }
+	if receivers[ "a" ].count() != 1 || receivers[ "b" ].count() != 0 || receivers[ "control" ].count() != 0 {
+		t.Fatalf( "an event in a: a=%d b=%d control=%d" , receivers[ "a" ].count() , receivers[ "b" ].count() , receivers[ "control" ].count() )
+	}
+
+	dispatcher.Emit( stores[ "b" ] , models.EventUserCreated , map[string]any{ "user_id": 2 } )
+	dispatcher.Emit( stores[ "control" ] , models.EventUserCreated , map[string]any{ "user_id": 3 } )
+	dispatcher.Emit( stores[ "a" ] , models.EventUserDeleted , map[string]any{ "user_id": 4 } )
+	note , err = dispatcher.Run()
+	if err != nil || note != "sent 3, failed 0" { t.Fatalf( "%q %v" , note , err ) }
+	if receivers[ "a" ].count() != 2 || receivers[ "b" ].count() != 1 || receivers[ "control" ].count() != 1 {
+		t.Fatalf( "after the second round: a=%d b=%d control=%d" , receivers[ "a" ].count() , receivers[ "b" ].count() , receivers[ "control" ].count() )
+	}
+	if note , _ = dispatcher.Run(); note != "nothing to send" { t.Fatalf( "sent twice: %s" , note ) }
+}
+
+// An instance that is archived stops delivering: Run only visits active ones.
+func TestAnArchivedInstanceDeliversNothing( t *testing.T ) {
+	item := newFixture( t , true )
+	item.dispatcher.Emit( item.store , models.EventUserCreated , nil )
+	if err := item.manager.Archive( item.iid ); err != nil { t.Fatal( err ) }
+	if note , err := item.dispatcher.Run(); err != nil || note != "nothing to send" { t.Fatalf( "%q %v" , note , err ) }
+	if len( item.requests ) != 0 { t.Fatalf( "%d requests from an archived instance" , len( item.requests ) ) }
 }
