@@ -424,7 +424,10 @@ const App = {
       Dom.text( Dom.get( "sidebar-user" ) , user.display_name );
       return;
     }
-    Dom.text( Dom.get( "sidebar-user" ) , user.display_name + " (" + ( I18n.get( "admin.role_" + user.role ) || user.role ) + ")" );
+    // The owner's own account says owner. The owner's seat inside an instance
+    // keeps its role, so the two are not mistaken for each other.
+    const ownerLabel = user.is_owner && user.scope === "c" ? I18n.get( "admin.owner_label" ) : "";
+    Dom.text( Dom.get( "sidebar-user" ) , user.display_name + " (" + ( ownerLabel || I18n.get( "admin.role_" + user.role ) || user.role ) + ")" );
   },
 
   // A fresh link for this account, to open on another device: once, or

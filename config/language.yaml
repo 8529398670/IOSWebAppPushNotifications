@@ -626,7 +626,8 @@ admin:
   delete_button: "Delete"
   # Empty this string to stop asking for confirmation before deleting.
   delete_confirm: "Permanently delete {name}? Their sessions, login links and API keys go with the account, and it cannot be undone. Disable the account instead if they might come back."
-  # Shown after the role of the one owner account, e.g. "admin (owner)".
+  # Shown after the role of the one owner account, e.g. "admin (owner)",
+  # and in the sidebar in place of the role on the owner's own account.
   owner_label: "owner"
 
 api_keys:
