@@ -19,7 +19,10 @@ const TwoFactor = {
       this.bound = true;
       Dom.onSubmit( Dom.get( "two-factor-step-form" ) , this.onCode.bind( this ) );
     }
-    Dom.get( "two-factor-step-code" ).focus();
+    // Asked from inside the page (Back to Instances), it opens above whatever
+    // is on screen, so bring it into view.
+    Dom.reveal( Dom.get( "two-factor-step" ) , "start" );
+    Dom.get( "two-factor-step-code" ).focus( { preventScroll: true } );
   },
 
   async onCode( event ) {
@@ -46,6 +49,7 @@ const TwoFactor = {
     this.me = me;
     if ( me.two_factor_enabled && me.auth === "session" && App.isSeat( me ) ) {
       Dom.show( Dom.get( "two-factor-seat-panel" ) , true );
+      Dom.onPress( Dom.get( "two-factor-seat-button" ) , () => Instances.handOff( Api.backToControl() , "/account/two-factor" ) );
       return;
     }
     if ( !me.two_factor_enabled || me.auth !== "session" || App.isSeat( me ) ) return;

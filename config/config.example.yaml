@@ -74,7 +74,7 @@ app:
   # The app's color: its icon, and the main color of the Mono theme. Empty
   # picks one of app.look's colors from app.name, the same one every time;
   # set #rrggbb to choose. [live]
-  accent: ""
+  accent: "#22a35a"
 
   # The letters on the app's icon. Empty takes them from app.name: the first
   # letters of its first two words ("TodoBoard" and "Todo board" are TB).

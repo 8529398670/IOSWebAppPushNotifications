@@ -28,48 +28,48 @@
 
 :root {
   --app-text: #212529;
-  --app-accent: #1f5fd6;
+  --app-accent: #15803d;
   --app-accent-fg: #ffffff;
-  --app-accent-text: #1f5fd6;
-  --app-second: #0b7a75;
+  --app-accent-text: #15803d;
+  --app-second: #3f6f21;
   --app-second-fg: #ffffff;
-  --app-second-text: #0b7a75;
-  --app-link: #1f5fd6;
-  --app-nav-link: #1f5fd6;
-  --app-bg: #eff4f5;
-  --app-surface: #fbfdfd;
-  --app-nested: #eaf3f3;
-  --app-chrome: #e7f2f1;
-  --app-bar: #e7f2f1;
+  --app-second-text: #3f6f21;
+  --app-link: #157d3c;
+  --app-nav-link: #157d3c;
+  --app-bg: #f1f3f2;
+  --app-surface: #fcfcfb;
+  --app-nested: #eef2ec;
+  --app-chrome: #ecf1e9;
+  --app-bar: #ecf1e9;
   --app-bar-text: #212529;
-  --app-bar-muted: #646b6d;
-  --app-row-odd: #fbfdfd;
-  --app-row-even: #edf2fb;
-  --app-info: #d9ebea;
-  --app-info-border: #8fc2c0;
-  --app-border: #cfd2d3;
+  --app-bar-muted: #6a6e6e;
+  --app-row-odd: #fcfcfb;
+  --app-row-even: #e8f4ea;
+  --app-info: #e2e8dc;
+  --app-info-border: #a7bd99;
+  --app-border: #d0d1d1;
   /* The other buttons: fill, label on it, and the outline's label (theme.js variants). */
-  --app-btn-secondary: #6c7f80;
+  --app-btn-secondary: #747d73;
   --app-btn-secondary-fg: #0b0d10;
-  --app-btn-secondary-text: #667778;
-  --app-btn-success: #1a8264;
+  --app-btn-secondary-text: #6d766c;
+  --app-btn-success: #198651;
   --app-btn-success-fg: #ffffff;
-  --app-btn-success-text: #1a8264;
-  --app-btn-danger: #c53a56;
+  --app-btn-success-text: #19834f;
+  --app-btn-danger: #c43e44;
   --app-btn-danger-fg: #ffffff;
-  --app-btn-danger-text: #c53a56;
-  --app-btn-warning: #e4b520;
+  --app-btn-danger-text: #c43e44;
+  --app-btn-warning: #e3b90d;
   --app-btn-warning-fg: #0b0d10;
-  --app-btn-warning-text: #8d7014;
-  --app-btn-info: #0b7a75;
+  --app-btn-warning-text: #886f08;
+  --app-btn-info: #3f6f21;
   --app-btn-info-fg: #ffffff;
-  --app-btn-info-text: #0b7a75;
-  --app-btn-light: #e0eced;
+  --app-btn-info-text: #3f6f21;
+  --app-btn-light: #e6ebe4;
   --app-btn-light-fg: #0b0d10;
-  --app-btn-light-text: #707677;
-  --app-btn-dark: #1e2f32;
+  --app-btn-light-text: #6e716d;
+  --app-btn-dark: #252e28;
   --app-btn-dark-fg: #ffffff;
-  --app-btn-dark-text: #1e2f32;
+  --app-btn-dark-text: #252e28;
   /* Every button's shape (theme.js buttonChoices). */
   --app-btn-radius: 0.75rem;
   --app-btn-weight: 400;
@@ -83,47 +83,47 @@
 
 :root[data-bs-theme="dark"] {
   --app-text: #dee2e6;
-  --app-accent: #6ea0ff;
+  --app-accent: #5fd38a;
   --app-accent-fg: #0b0d10;
-  --app-accent-text: #6ea0ff;
-  --app-second: #5fd3c4;
+  --app-accent-text: #5fd38a;
+  --app-second: #a3d977;
   --app-second-fg: #0b0d10;
-  --app-second-text: #5fd3c4;
-  --app-link: #6ea0ff;
-  --app-nav-link: #6ea0ff;
-  --app-bg: #13191b;
-  --app-surface: #1a1f24;
-  --app-nested: #1f2c2f;
-  --app-chrome: #202e31;
-  --app-bar: #202e31;
+  --app-second-text: #a3d977;
+  --app-link: #5fd38a;
+  --app-nav-link: #5fd38a;
+  --app-bg: #151918;
+  --app-surface: #1b1f23;
+  --app-nested: #252d29;
+  --app-chrome: #272f2a;
+  --app-bar: #272f2a;
   --app-bar-text: #dee2e6;
-  --app-bar-muted: #969ea1;
-  --app-row-odd: #1a1f24;
-  --app-row-even: #222b38;
-  --app-info: #24383a;
-  --app-info-border: #39706c;
-  --app-border: #41464b;
-  --app-btn-secondary: #859a9c;
+  --app-bar-muted: #989e9f;
+  --app-row-odd: #1b1f23;
+  --app-row-even: #1d3325;
+  --app-info: #2e392f;
+  --app-info-border: #587349;
+  --app-border: #42464a;
+  --app-btn-secondary: #8f9b90;
   --app-btn-secondary-fg: #0b0d10;
-  --app-btn-secondary-text: #859a9c;
-  --app-btn-success: #45bb8e;
+  --app-btn-secondary-text: #8f9b90;
+  --app-btn-success: #43c180;
   --app-btn-success-fg: #0b0d10;
-  --app-btn-success-text: #45bb8e;
-  --app-btn-danger: #e07186;
+  --app-btn-success-text: #43c180;
+  --app-btn-danger: #de7778;
   --app-btn-danger-fg: #0b0d10;
-  --app-btn-danger-text: #e07186;
-  --app-btn-warning: #eec851;
+  --app-btn-danger-text: #de7778;
+  --app-btn-warning: #ecce43;
   --app-btn-warning-fg: #0b0d10;
-  --app-btn-warning-text: #eec851;
-  --app-btn-info: #5fd3c4;
+  --app-btn-warning-text: #ecce43;
+  --app-btn-info: #a3d977;
   --app-btn-info-fg: #0b0d10;
-  --app-btn-info-text: #5fd3c4;
-  --app-btn-light: #e9f5f5;
+  --app-btn-info-text: #a3d977;
+  --app-btn-light: #f0f6ed;
   --app-btn-light-fg: #0b0d10;
-  --app-btn-light-text: #e9f5f5;
-  --app-btn-dark: #283a3c;
+  --app-btn-light-text: #f0f6ed;
+  --app-btn-dark: #313b32;
   --app-btn-dark-fg: #ffffff;
-  --app-btn-dark-text: #7e898a;
+  --app-btn-dark-text: #838984;
 }
 
 /* Both selectors, because Bootstrap sets these on [data-bs-theme=dark] too. */
@@ -562,7 +562,7 @@ html { scrollbar-gutter: stable; overflow-anchor: auto; }
    characters is hard to follow back to its start. */
 .view-description, .view .card-text, .view .form-text, .view .alert p { max-width: 70ch; }
 /* An old link to a card (#two-factor) scrolls to it; clear the sticky navbar. */
-.view .card { scroll-margin-top: calc(var(--app-navbar-height) + 1rem); }
+.view .card, #two-factor-step { scroll-margin-top: calc(var(--app-navbar-height) + 1rem); }
 
 /* Anything side by side inside a screen is Bootstrap's grid -- .row, .col-*,
    row-cols-*, g-* -- never a grid written here. One column on a phone, and
@@ -698,8 +698,8 @@ th[aria-sort="descending"] .th-sort::after { content: " \2193"; }
 /* The Appearance screen: the list of themes beside the one being edited. */
 .theme-swatch {
   --swatch-bg: #f7f8fa;
-  --swatch-accent: #1f5fd6;
-  --swatch-second: #0b7a75;
+  --swatch-accent: #15803d;
+  --swatch-second: #3f6f21;
   flex: none;
   width: 1.25rem;
   height: 1.25rem;

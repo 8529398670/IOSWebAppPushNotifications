@@ -82,8 +82,8 @@ const Theme = {
   // theme reaches people who already made their own list. Never reuse or
   // lower a since; moving a theme in this list does not move it in saved ones.
   builtIn: [
-    { id: "default" , mode: "light" , accent: "#1f5fd6" , second: "#0b7a75" , overrides: { rowEven: "#edf2fb" } ,
-      dark: { accent: "#6ea0ff" , second: "#5fd3c4" , overrides: { rowEven: "#222b38" } } },
+    { id: "default" , mode: "light" , accent: "#15803d" , second: "#3f6f21" , overrides: { rowEven: "#e8f4ea" } ,
+      dark: { accent: "#5fd38a" , second: "#a3d977" , overrides: { rowEven: "#1d3325" } } },
     // Mono is the app's own color (server/brand, from app.accent in
     // config.yaml, served as /js/brand.js) in both modes, so the page matches
     // the tab icon. A page without brand.js has no Mono.
@@ -127,7 +127,7 @@ const Theme = {
 
   // Changes to a built-in theme after people may have saved it: a saved list
   // holds a copy, so editing builtIn alone never reaches them. Each change
-  // names the theme (id), the mode, an override field, what it was (null:
+  // names the theme (id), the mode, a field (an override, or one of modeFields), what it was (null:
   // not set) and what it is now (null: not set, so the worked-out color
   // shows). A saved theme gets it once, when its list has not seen that
   // since, and only while the field is still what it was: a color someone
@@ -166,6 +166,13 @@ const Theme = {
     { since: 3 , id: "midnight" , mode: "dark" , field: "rowEven" , was: null , now: "#22264a" },
     { since: 3 , id: "slate" , mode: "light" , field: "rowEven" , was: null , now: "#f0f3f5" },
     { since: 3 , id: "slate" , mode: "dark" , field: "rowEven" , was: null , now: "#262e37" },
+    // Default went from blue and teal to green.
+    { since: 5 , id: "default" , mode: "light" , field: "accent" , was: "#1f5fd6" , now: "#15803d" },
+    { since: 5 , id: "default" , mode: "light" , field: "second" , was: "#0b7a75" , now: "#3f6f21" },
+    { since: 5 , id: "default" , mode: "light" , field: "rowEven" , was: "#edf2fb" , now: "#e8f4ea" },
+    { since: 5 , id: "default" , mode: "dark" , field: "accent" , was: "#6ea0ff" , now: "#5fd38a" },
+    { since: 5 , id: "default" , mode: "dark" , field: "second" , was: "#5fd3c4" , now: "#a3d977" },
+    { since: 5 , id: "default" , mode: "dark" , field: "rowEven" , was: "#222b38" , now: "#1d3325" },
   ],
 
   // A saved theme with the built-in changes its list has not seen applied,
@@ -175,13 +182,16 @@ const Theme = {
       if ( change.since <= seen || change.id !== theme.id ) return;
       const colors = theme.mode === change.mode ? theme : theme[ change.mode ];
       if ( !colors || typeof colors !== "object" ) return;
-      const overrides = colors.overrides = Object.assign( {} , colors.overrides || {} );
-      const current = overrides[ change.field ];
+      // accent, second, background and surface sit on the theme itself.
+      const own = this.modeFields.includes( change.field );
+      if ( !own ) colors.overrides = Object.assign( {} , colors.overrides || {} );
+      const target = own ? colors : colors.overrides;
+      const current = target[ change.field ];
       const same = change.was === null ? current === undefined
         : String( current || "" ).toLowerCase() === change.was.toLowerCase();
       if ( !same ) return;
-      if ( change.now === null ) delete overrides[ change.field ];
-      else overrides[ change.field ] = change.now;
+      if ( change.now === null ) delete target[ change.field ];
+      else target[ change.field ] = change.now;
     } );
     return theme;
   },

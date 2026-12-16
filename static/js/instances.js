@@ -34,7 +34,8 @@ const Instances = {
   },
 
   // Follows a hand-off link: it is spent by this POST, as a login link is.
-  async handOff( asked ) {
+  // path is the screen to land on.
+  async handOff( asked , path = "/" ) {
     try {
       const link = await asked;
       const result = await Api.login( link.login_path.replace( /^\/login\// , "" ) );
@@ -42,7 +43,7 @@ const Instances = {
         TwoFactor.ask( result.challenge );
         return;
       }
-      window.location.replace( "/" );
+      window.location.replace( path );
     } catch ( error ) {
       App.showError( error.message );
     }
