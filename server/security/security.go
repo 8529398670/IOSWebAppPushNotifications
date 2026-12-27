@@ -148,13 +148,18 @@ func New( manager *instances.Manager , settings *config.Holder ) ( guard *Guard 
 // ScopeOf is the scope a credential names: "c" for control, an instance id,
 // or "" for a two-part credential from before instances. ok is false for
 // anything else, which resolves nowhere.
+//
+// scope is a copy. A credential from a header or cookie is only a window onto
+// the request's own memory, which the next request on the connection writes
+// over, while the scope is kept for longer, such as by the pool of open
+// databases.
 func ScopeOf( credential string ) ( scope string , ok bool ) {
 	parts := strings.Split( credential , "." )
 	switch len( parts ) {
 	case 2:
 		ok = true
 	case 3:
-		scope = parts[ 0 ]
+		scope = strings.Clone( parts[ 0 ] )
 		ok = scope == instances.ControlScope || instances.ValidIID( scope )
 	}
 	return
@@ -261,7 +266,7 @@ func ( guard *Guard ) SetHint( c fiber.Ctx , scope string ) {
 // or with none, the only instance when there is exactly one (INST-19). ""
 // means none: it answers like an unknown scope.
 func ( guard *Guard ) HintScope( c fiber.Ctx ) ( scope string ) {
-	scope = c.Cookies( HintCookie )
+	scope = strings.Clone( c.Cookies( HintCookie ) )
 	if scope == instances.ControlScope || instances.ValidIID( scope ) { return }
 	scope = ""
 	if only , ok := guard.Instances.Only(); ok { scope = only }

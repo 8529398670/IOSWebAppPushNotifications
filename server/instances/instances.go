@@ -409,6 +409,8 @@ func ( manager *Manager ) Acquire( iid string ) ( store *db.Store , release func
 		err = ErrUnknown
 	}
 	if err != nil { return }
+	// The registry's own string: iid is the caller's, and is kept below.
+	iid = instance.IID
 	open , ok := manager.open[ iid ]
 	if ok == false {
 		manager.evictLocked()

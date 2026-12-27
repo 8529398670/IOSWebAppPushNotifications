@@ -322,6 +322,10 @@ func run() ( err error ) {
 		// An empty Server header keeps the response from advertising which
 		// framework and version is running -- free reconnaissance otherwise.
 		ServerHeader: "",
+		// Header, cookie, query and path values are copies, not windows onto
+		// the request's memory: anything kept past the request (a map key, a
+		// goroutine) would otherwise change under it with the next one.
+		Immutable:    true,
 		BodyLimit:    cfg.BodyLimit,
 		// Bodies are streamed so the import of an account transfer bundle
 		// can read one past the body limit as it arrives (spec AUTH-83).
